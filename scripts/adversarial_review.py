@@ -642,7 +642,7 @@ def run_review(
         blocked = ["存在无法解析的文件路径，无法确认是否涉及个人数据"] if "?" in paths else []
         blocked += [f"个人数据路径：{p}" for p in personal_check([p for p in paths if p != "?"])]
         blocked += [f"疑似凭据，{h}" for h in scan(f"{intent}\n{diff}")]
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 发送前检查任何异常都必须失败关闭，不发送
         return ReviewResult("ERROR", summary, errors=[f"发送前检查失败：{type(e).__name__}: {e}"])
     if blocked:
         return ReviewResult(
@@ -662,7 +662,7 @@ def run_review(
         for key, fut in futures.items():
             try:
                 result.findings.extend(fut.result())
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 单个视角失败要记入错误并判 ERROR，不能拖垮其他视角
                 result.errors.append(f"{LENSES[key].name} 审查失败：{type(e).__name__}: {e}")
 
     if result.findings and not result.errors:
@@ -671,7 +671,7 @@ def run_review(
                 chat(build_judge_messages(intent, principles, result.findings, diff)),
                 [f.id for f in result.findings],
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 主审失败一律判 ERROR（失败关闭）
             result.errors.append(f"主审判断失败：{type(e).__name__}: {e}")
 
     result.verdict = decide_verdict(result.findings, result.decisions, result.errors)
@@ -724,7 +724,7 @@ def main() -> int:
             result = run_review(
                 intent, principles, diff, chat, scan=gitleaks_scan(env.get("GITLEAKS_CONFIG"))
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 任何异常都转为 ERROR 结论并照常发布报告
             result = ReviewResult("ERROR", "", errors=[f"{type(e).__name__}: {e}"])
 
     body = _redact(render_comment(result, model, head_sha), [api_key, token])
@@ -743,7 +743,7 @@ def main() -> int:
                 upsert_pr_comment(repo, pr, token, body)
                 published = True
                 break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 发布重试：任何异常都重试，用尽后作业失败
                 print(f"写 PR 评论失败（第 {attempt + 1} 次）：{type(e).__name__}", file=sys.stderr)
                 time.sleep(5 * (attempt + 1))
         if not published and summary_file:

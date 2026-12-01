@@ -8,7 +8,8 @@ import pytest
 
 _path = Path(__file__).resolve().parents[1] / "scripts" / "adversarial_review.py"
 _spec = importlib.util.spec_from_file_location("adversarial_review", _path)
-assert _spec and _spec.loader
+assert _spec
+assert _spec.loader
 ar = importlib.util.module_from_spec(_spec)
 sys.modules["adversarial_review"] = ar  # dataclass 需要模块可被找到
 _spec.loader.exec_module(ar)
@@ -164,7 +165,9 @@ def test_run_review_end_to_end_with_fake_model() -> None:
     assert len(calls) == 2  # 1 个审查员 + 1 次主审
     body = ar.render_comment(result, "test-model", "abcdef1234")
     assert body.startswith(ar.COMMENT_MARKER)
-    assert "REJECT" in body and "泄露密钥" in body and "abcdef1" in body
+    assert "REJECT" in body
+    assert "泄露密钥" in body
+    assert "abcdef1" in body
 
 
 def test_malformed_reviewer_output_is_error_not_pass() -> None:
@@ -222,7 +225,9 @@ def test_secret_in_material_blocks_sending() -> None:
     )
     assert result.verdict == "ERROR"
     assert "未向外部模型发送" in result.errors[0]
-    assert "PR 描述" in seen[0] and "deleted-line-secret" in seen[0]  # 扫的是实际要发出的全部材料
+    # 扫的是实际要发出的全部材料
+    assert "PR 描述" in seen[0]
+    assert "deleted-line-secret" in seen[0]
     assert "deleted-line-secret" not in ar.render_comment(result, "m")  # 报告不含原文
 
 
@@ -254,7 +259,8 @@ def test_gitleaks_scan_detects_and_redacts() -> None:
     scan = ar.gitleaks_scan(None)
     key = "AIzaSy" + "D-1234567890abcdefghijklmnopqrstu"
     hits = scan(f"line1\nGOOGLE_KEY={key}\n")
-    assert hits and all(key not in h for h in hits)
+    assert hits
+    assert all(key not in h for h in hits)
     assert scan("nothing here\n") == []
 
 
@@ -282,7 +288,8 @@ def test_main_fork_fails_closed(
     monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-be-used")
     assert ar.main() == 1
     captured = capsys.readouterr()
-    assert "verdict=ERROR" in captured.out and "fork" in captured.out
+    assert "verdict=ERROR" in captured.out
+    assert "fork" in captured.out
     assert "sk-should-not-be-used" not in captured.out + captured.err
 
 
