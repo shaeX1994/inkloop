@@ -21,8 +21,9 @@ description: >-
 ## 会话结束前（必做）
 
 **写之前先刷新，写完用推送检测冲突**：
-1. 以**当前分支**上的 `progress.md` 为基础（上一轮的交接可能还在未合并的分支里，不能以 `origin/main` 覆盖它）；
-   再把 `origin/main` 上的新改动合并进来（`git merge origin/main`）。`origin/main` 还没有这个文件时，跳过这一步。
+1. 先 `git fetch origin`，确保 `origin/main` 是最新的（会话期间可能有别的 PR 刚合并）。
+   以**当前分支**上的 `progress.md` 为基础（上一轮的交接可能还在未合并的分支里，不能以 `origin/main` 覆盖它）；
+   再把 `origin/main` 上的新改动合并进来（`git merge origin/main`）。`origin/main` 还没有这个文件时，跳过合并。
 2. 再查一次相关 PR 与 CI 的**当前**状态（会话期间可能已经合并或失败），按此刻的事实写。
 3. 提交并推送。**推送被拒（non-fast-forward）就说明有别的会话同时写了**：拉取、合并对方的改动、重新核对后再推。
    不要用 force push 覆盖别人的交接。

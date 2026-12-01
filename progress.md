@@ -49,6 +49,7 @@
 - CodeRabbit 有时只留评论不批准且不说明原因：评论 `@coderabbitai full review` 触发完整审查，它会重新评估批准（不是绕过审查）。
 - `ruff --fix` 会删掉当前规则集里"多余"的 noqa（RUF100）：为尚未启用的规则预加豁免是无效的。
 - 不要把临时脚本命名成标准库模块名（如 `ast.py`），会遮住标准库。
+- CodeRabbit 在分支提交过于频繁时会自动暂停审查（Reviews paused）：评论 `@coderabbitai resume` 恢复。修复尽量攒成一次推送。
 - 持有密钥的 CI 步骤绝不能执行 PR 自带的代码（PR #2 首次对抗审查发现的 high）。
 - 对抗审查不监听 `edited`：审查机器人改写 PR 描述会反复触发、浪费费用。
 - 解析 git 输出用 `-z` 与 `core.quotePath=false`；中文路径曾两次绕过检查。
