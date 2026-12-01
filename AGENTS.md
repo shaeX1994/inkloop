@@ -48,6 +48,9 @@ uv run inkloop doctor         # 自检配置（不输出密钥）
 - 开 PR 后启用自动合并；CodeRabbit 或对抗审查提出的问题修复后再推送，不要用
   `@coderabbitai approve` 绕过审查。
 - 被审查判为高风险、转人工审批的 PR，通知仓库所有者处理。
+- 跨模型审查按 `docs/cross-model-review.md` 执行：GPT 独立审查（不给它 Claude 的自查结论），
+  Claude 把每条意见归为「成立 / 不成立 / 待验证」，只修成立的；二次审查有条件触发，不无限循环；
+  结论按该文第八节格式写进 PR 评论。
 - commit message 用中文，说明"为什么"。
 
 ## 经验沉淀（每次合并后）
