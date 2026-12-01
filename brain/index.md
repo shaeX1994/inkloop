@@ -10,9 +10,9 @@
 
 ## 审查经验（review-learnings）
 
-- [[review-learnings/redaction-at-the-sink]]：脱敏要做在所有输出的汇合点，覆盖完整值
-- [[review-learnings/allowlist-after-denylist]]：白名单要精确、在禁止规则之后判断
-- [[review-learnings/git-machine-readable-output]]：解析 git 输出用 `-z` 等机器格式，历史检查覆盖合并提交
-- [[review-learnings/windows-portability]]：Windows 上的目录、编码、时区差异
-- [[review-learnings/diagnostics-must-not-echo-input]]：报错信息不回显用户输入
-- [[review-learnings/review-pipeline-bootstrap]]：审查流水线自身的坑（自批准、自动合并、API 限制）
+- [redaction-at-the-sink](review-learnings/redaction-at-the-sink.md)：脱敏要做在所有输出的汇合点，覆盖完整值
+- [allowlist-after-denylist](review-learnings/allowlist-after-denylist.md)：白名单要精确、在禁止规则之后判断
+- [git-machine-readable-output](review-learnings/git-machine-readable-output.md)：解析 git 输出用 `-z` 等机器格式，历史检查覆盖合并提交
+- [windows-portability](review-learnings/windows-portability.md)：Windows 上的目录、编码、时区差异
+- [diagnostics-must-not-echo-input](review-learnings/diagnostics-must-not-echo-input.md)：报错信息不回显用户输入
+- [review-pipeline-bootstrap](review-learnings/review-pipeline-bootstrap.md)：审查流水线自身的坑（自批准、自动合并、API 限制）

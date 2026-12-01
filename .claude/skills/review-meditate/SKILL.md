@@ -18,6 +18,8 @@ description: >-
 
 ## 流程
 
+开始前确认没有未合并的 reflect / meditate PR，并基于最新的 main（避免并发改同一份经验库）。
+
 1. **快照**：读 `brain/index.md`、`brain/review-learnings/*.md`、`docs/principles.md`、`AGENTS.md`。
 2. **审计**：逐条标出
    - 过时：对应代码已删除或重写，经验不再成立 → 删除或改写；
