@@ -7,8 +7,19 @@ import logging
 import sys
 
 from inkloop import __version__
-from inkloop.config import ConfigError, load_secrets, load_settings, secrets_path, workspace_path
+from inkloop.config import (
+    ConfigError,
+    Secrets,
+    Settings,
+    load_secrets,
+    load_settings,
+    secrets_path,
+    workspace_path,
+)
+from inkloop.daily import run_daily
+from inkloop.llm import GeminiWriter, OpenAIJudge
 from inkloop.redaction import redact, setup_logging
+from inkloop.wechat import WeChatClient
 
 log = logging.getLogger("inkloop")
 
@@ -43,11 +54,80 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _utf8_stdio() -> None:
+    """Windows 计划任务把输出重定向到文件时默认是 GBK，遇到生僻字会崩，统一改 UTF-8。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+def _wechat_client(secrets: Secrets, settings: Settings) -> WeChatClient | None:
+    if secrets.wechat is None:
+        return None
+    return WeChatClient(secrets.wechat.app_id, secrets.wechat.app_secret, settings.wechat.proxy)
+
+
+def cmd_wechat_check(_: argparse.Namespace) -> int:
+    """连通性检查：取 token 并查询草稿数量，不写入任何内容。"""
+    try:
+        settings, secrets = load_settings(), load_secrets()
+        client = _wechat_client(secrets, settings)
+        if client is None:
+            _out("[x] secrets.toml 里没有 [wechat]")
+            return 1
+        _out(f"[ok] 公众号接口可用，草稿箱现有 {client.draft_count()} 篇")
+    except Exception as e:
+        _out(f"[x] {e}")
+        return 1
+    return 0
+
+
+def cmd_daily(_: argparse.Namespace) -> int:
+    """每日任务，可重复执行。"""
+    try:
+        settings, secrets = load_settings(), load_secrets()
+    except ConfigError as e:
+        log.error("%s", e)
+        return 1
+    if secrets.gemini is None or secrets.openai is None:
+        log.error("secrets.toml 需要 [gemini] 和 [openai] 两段")
+        return 1
+    writer = GeminiWriter(
+        secrets.gemini.api_key, settings.gemini.writer_model, secrets.gemini.base_url
+    )
+    judge = OpenAIJudge(
+        secrets.openai.api_key, settings.openai.judge_model, secrets.openai.base_url
+    )
+    try:
+        result = run_daily(
+            workspace_path(),
+            writer=writer,
+            judge=judge,
+            publisher=_wechat_client(secrets, settings),
+            timezone=settings.schedule.timezone,
+            author=settings.wechat.author,
+            max_rounds=min(settings.pipeline.max_self_revise_rounds, 2),
+            min_gain=settings.pipeline.min_score_gain,
+        )
+    except Exception:
+        log.exception("每日任务异常退出")
+        return 1
+    level = logging.INFO if result.status in {"done", "already_done", "no_topic"} else logging.ERROR
+    log.log(level, "[%s] %s", result.status, result.message)
+    return 0 if level == logging.INFO else 2
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
     setup_logging()
     parser = argparse.ArgumentParser(prog="inkloop")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="检查配置（不输出密钥）").set_defaults(func=cmd_doctor)
+    sub.add_parser("wechat-check", help="检查公众号接口连通性").set_defaults(func=cmd_wechat_check)
+    sub.add_parser("daily", help="写今天的文章并存入草稿箱（可重复执行）").set_defaults(
+        func=cmd_daily
+    )
     args = parser.parse_args(argv)
     rc: int = args.func(args)
     return rc

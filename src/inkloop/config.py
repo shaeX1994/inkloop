@@ -78,8 +78,16 @@ class WeChatSecrets(_Strict):
     _check_secret = field_validator("app_secret")(_non_empty_secret)
 
 
+class OpenAISecrets(_Strict):
+    api_key: SecretStr
+    base_url: SecretStr | None = None  # 自定义接入地址（中转/代理，可能含凭据），可选
+
+    _check = field_validator("api_key")(_non_empty_secret)
+
+
 class Secrets(_Strict):
     gemini: GeminiSecrets | None = None
+    openai: OpenAISecrets | None = None
     feishu: FeishuSecrets | None = None
     wechat: WeChatSecrets | None = None
 
@@ -125,7 +133,12 @@ class GeminiSettings(_Strict):
     judge_model: NonEmptyStr | None = None  # 评审模型，不填则与写作模型相同（建议不同）
 
 
+class OpenAISettings(_Strict):
+    judge_model: NonEmptyStr = "gpt-5-mini"  # 文章自评模型（与写作模型跨厂商）
+
+
 class WeChatSettings(_Strict):
+    author: str = ""  # 草稿署名，可留空
     # 可选：通过固定出口 IP 的 HTTPS 代理调用微信接口，应对家宽 IP 变化
     proxy: SecretStr | None = None  # 可能含代理凭据
 
@@ -134,6 +147,7 @@ class Settings(_Strict):
     schedule: ScheduleSettings = ScheduleSettings()
     pipeline: PipelineSettings = PipelineSettings()
     gemini: GeminiSettings
+    openai: OpenAISettings = OpenAISettings()
     wechat: WeChatSettings = WeChatSettings()
 
 

@@ -1,0 +1,71 @@
+"""封面：米色底 + 宋体大字短语 + 地点小字。尺寸为公众号头条封面 2.35:1。"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+log = logging.getLogger(__name__)
+
+SIZE = (900, 383)
+BG = (243, 237, 226)
+INK = (43, 38, 33)
+ACCENT = (163, 62, 45)
+
+SONGTI_CANDIDATES = [
+    # Windows
+    "C:/Windows/Fonts/simsun.ttc",
+    "C:/Windows/Fonts/STSONG.TTF",
+    "C:/Windows/Fonts/simsunb.ttf",
+    # macOS / Linux 兜底
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+]
+
+
+def find_songti() -> Path | None:
+    for c in SONGTI_CANDIDATES:
+        p = Path(c)
+        if p.is_file():
+            return p
+    return None
+
+
+def _font(path: Path | None, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if path is None:
+        return ImageFont.load_default(size=size)
+    return ImageFont.truetype(str(path), size=size)
+
+
+def make_cover(phrase: str, place: str, out: Path, font_path: Path | None = None) -> Path:
+    font_path = font_path or find_songti()
+    if font_path is None:
+        log.warning("没有找到宋体字体，封面使用默认字体（%s）", sys.platform)
+    img = Image.new("RGB", SIZE, BG)
+    draw = ImageDraw.Draw(img)
+
+    # 主短语：按宽度自适应字号
+    size = 96
+    big = _font(font_path, size)
+    while size > 40 and draw.textlength(phrase, font=big) > SIZE[0] * 0.8:
+        size -= 4
+        big = _font(font_path, size)
+    w = draw.textlength(phrase, font=big)
+    y = SIZE[1] * 0.36
+    draw.text(((SIZE[0] - w) / 2, y - size / 2), phrase, font=big, fill=INK)
+
+    # 细线 + 地点
+    line_y = y + size * 0.75
+    draw.line([(SIZE[0] / 2 - 30, line_y), (SIZE[0] / 2 + 30, line_y)], fill=ACCENT, width=2)
+    if place:
+        small = _font(font_path, 26)
+        sw = draw.textlength(place, font=small)
+        draw.text(((SIZE[0] - sw) / 2, line_y + 18), place, font=small, fill=ACCENT)
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out, "JPEG", quality=92)
+    return out

@@ -42,7 +42,12 @@ def test_loaded_secrets_are_registered_for_redaction(tmp_path: Path) -> None:
 
 def test_configured_sections(tmp_path: Path) -> None:
     s = load_secrets(_write_secrets(tmp_path))
-    assert s.configured_sections() == {"gemini": True, "feishu": False, "wechat": True}
+    assert s.configured_sections() == {
+        "gemini": True,
+        "feishu": False,
+        "wechat": True,
+        "openai": False,
+    }
 
 
 def test_refuses_secrets_inside_git_repo(tmp_path: Path) -> None:
