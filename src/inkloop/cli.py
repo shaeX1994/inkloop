@@ -8,32 +8,37 @@ import sys
 
 from inkloop import __version__
 from inkloop.config import ConfigError, load_secrets, load_settings, secrets_path, workspace_path
-from inkloop.redaction import setup_logging
+from inkloop.redaction import redact, setup_logging
 
 log = logging.getLogger("inkloop")
+
+
+def _out(text: str) -> None:
+    """CLI 输出统一走脱敏。"""
+    print(redact(text))
 
 
 def cmd_doctor(_: argparse.Namespace) -> int:
     """自检：只报告各项是否已配置，绝不输出任何密钥值。"""
     ok = True
-    print(f"inkloop {__version__}")
-    print(f"工作区: {workspace_path()}")
-    print(f"密钥文件: {secrets_path()}")
+    _out(f"inkloop {__version__}")
+    _out(f"工作区: {workspace_path()}")
+    _out(f"密钥文件: {secrets_path()}")
 
     try:
         settings = load_settings()
-        print(f"[ok] settings 已加载，每日写稿时间 {settings.schedule.write_time}")
+        _out(f"[ok] settings 已加载，每日写稿时间 {settings.schedule.write_time}")
     except ConfigError as e:
         ok = False
-        print(f"[x] {e}")
+        _out(f"[x] {e}")
 
     try:
         secrets = load_secrets()
         for name, present in secrets.configured_sections().items():
-            print(f"[{'ok' if present else '--'}] {name}: {'已配置' if present else '未配置'}")
+            _out(f"[{'ok' if present else '--'}] {name}: {'已配置' if present else '未配置'}")
     except ConfigError as e:
         ok = False
-        print(f"[x] {e}")
+        _out(f"[x] {e}")
 
     return 0 if ok else 1
 

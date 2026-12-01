@@ -46,7 +46,14 @@ jobs:
         with:
           fetch-depth: 0
       - name: personal data guard
-        run: python scripts/check_personal_data.py
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ]; then
+            python -I scripts/check_personal_data.py --since "$BASE_SHA"
+          else
+            python -I scripts/check_personal_data.py
+          fi
       - name: gitleaks
         uses: gitleaks/gitleaks-action@v2
         env:

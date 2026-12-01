@@ -47,7 +47,7 @@ uv run inkloop doctor
 
 ## 开发：审查与自动合并
 
-每个 PR 都要过三道关，全部通过后**自动合并**（squash）：
+每个 PR 都要过三道关，全部通过后**自动合并**（squash）。自动合并用的是 GitHub 原生的 auto-merge：仓库已开启 "Allow auto-merge"，开 PR 的人（或 agent）在 PR 上启用后，GitHub 会在所有必需检查和审批满足时自动执行合并，不需要额外的合并 workflow。
 
 | 层 | 工具 | 拦什么 |
 |---|---|---|

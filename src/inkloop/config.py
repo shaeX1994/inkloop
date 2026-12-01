@@ -12,11 +12,13 @@
 from __future__ import annotations
 
 import os
+import stat
+import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
 
 from inkloop.redaction import register_secret
 
@@ -33,22 +35,37 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def _non_empty_secret(v: SecretStr) -> SecretStr:
+    if not v.get_secret_value().strip():
+        raise ValueError("不能为空")
+    return v
+
+
 # ---------- secrets ----------
 
 
 class GeminiSecrets(_Strict):
     api_key: SecretStr
-    base_url: str | None = None  # 自定义接入地址（中转/代理），可选
+    base_url: SecretStr | None = None  # 自定义接入地址（中转/代理，可能含凭据），可选
+
+    _check_key = field_validator("api_key")(_non_empty_secret)
 
 
 class FeishuSecrets(_Strict):
-    app_id: str
+    app_id: NonEmptyStr
     app_secret: SecretStr
+
+    _check_secret = field_validator("app_secret")(_non_empty_secret)
 
 
 class WeChatSecrets(_Strict):
-    app_id: str
+    app_id: NonEmptyStr
     app_secret: SecretStr
+
+    _check_secret = field_validator("app_secret")(_non_empty_secret)
 
 
 class Secrets(_Strict):
@@ -83,13 +100,13 @@ class PipelineSettings(_Strict):
 
 
 class GeminiSettings(_Strict):
-    writer_model: str
-    judge_model: str | None = None  # 评审模型，不填则与写作模型相同（建议不同）
+    writer_model: NonEmptyStr
+    judge_model: NonEmptyStr | None = None  # 评审模型，不填则与写作模型相同（建议不同）
 
 
 class WeChatSettings(_Strict):
     # 可选：通过固定出口 IP 的 HTTPS 代理调用微信接口，应对家宽 IP 变化
-    proxy: str | None = None
+    proxy: SecretStr | None = None  # 可能含代理凭据
 
 
 class Settings(_Strict):
@@ -108,9 +125,15 @@ def _read_toml(path: Path) -> dict[str, Any]:
             return tomllib.load(f)
     except FileNotFoundError as e:
         raise ConfigError(f"配置文件不存在: {path}") from e
-    except tomllib.TOMLDecodeError as e:
-        # 不回显文件内容，只报位置
-        raise ConfigError(f"配置文件格式错误: {path}（{e.__class__.__name__}）") from None
+    except IsADirectoryError as e:
+        raise ConfigError(f"配置路径是目录而不是文件: {path}") from e
+    except OSError as e:
+        raise ConfigError(f"配置文件无法读取: {path}（{e.__class__.__name__}）") from e
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        # 不回显文件内容
+        raise ConfigError(
+            f"配置文件格式错误: {path}（{e.__class__.__name__}，需为 UTF-8 编码的 TOML）"
+        ) from None
 
 
 def _find_git_root(start: Path) -> Path | None:
@@ -137,6 +160,7 @@ def load_secrets(path: Path | None = None) -> Secrets:
             f"拒绝加载：密钥文件位于 git 仓库内（{git_root}）。"
             f"请移到仓库之外，例如 {DEFAULT_SECRETS_FILE}"
         )
+    _check_permissions(path)
     try:
         secrets = Secrets.model_validate(_read_toml(path))
     except ConfigError:
@@ -151,11 +175,22 @@ def load_secrets(path: Path | None = None) -> Secrets:
 def load_settings(path: Path | None = None) -> Settings:
     path = path or (workspace_path() / "settings.toml")
     try:
-        return Settings.model_validate(_read_toml(path))
+        settings = Settings.model_validate(_read_toml(path))
     except ConfigError:
         raise
     except Exception as e:
         raise ConfigError(f"settings 字段不合法: {path}（{_safe_error(e)}）") from None
+    _register_all(settings)
+    return settings
+
+
+def _check_permissions(path: Path) -> None:
+    """POSIX 上拒绝组/其他用户可读的密钥文件。Windows 依赖用户目录 ACL，不做检查。"""
+    if sys.platform == "win32" or not path.is_file():
+        return
+    mode = path.stat().st_mode
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise ConfigError(f"密钥文件权限过宽: {path}，请执行 chmod 600 {path}")
 
 
 def _safe_error(e: Exception) -> str:

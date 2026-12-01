@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ def _clean() -> None:
 
 def _write_secrets(dir_: Path) -> Path:
     p = dir_ / "secrets.toml"
+    p.touch(mode=0o600)
     p.write_text(
         f'[gemini]\napi_key = "{SECRET}"\n'
         '[wechat]\napp_id = "wx1"\napp_secret = "wechat-secret-xyz"\n',
@@ -53,10 +55,52 @@ def test_refuses_secrets_inside_git_repo(tmp_path: Path) -> None:
 
 def test_invalid_field_error_does_not_echo_value(tmp_path: Path) -> None:
     p = tmp_path / "secrets.toml"
+    p.touch(mode=0o600)
     p.write_text(f'[gemini]\napi_key = "{SECRET}"\nunknown = "{SECRET}"\n', encoding="utf-8")
     with pytest.raises(ConfigError) as ei:
         load_secrets(p)
     assert SECRET not in str(ei.value)
+
+
+def test_empty_secret_values_rejected(tmp_path: Path) -> None:
+    p = tmp_path / "secrets.toml"
+    p.write_text('[wechat]\napp_id = ""\napp_secret = "  "\n', encoding="utf-8")
+    p.chmod(0o600)
+    with pytest.raises(ConfigError, match="wechat"):
+        load_secrets(p)
+
+
+def test_base_url_is_secret_and_registered(tmp_path: Path) -> None:
+    p = tmp_path / "secrets.toml"
+    url = "https://bob:relaypass123@relay.example.com/v1"
+    p.write_text(f'[gemini]\napi_key = "k-123456789"\nbase_url = "{url}"\n', encoding="utf-8")
+    p.chmod(0o600)
+    s = load_secrets(p)
+    assert url not in repr(s)
+    assert url not in redact(f"calling {url}")
+
+
+def test_directory_path_gives_clear_error(tmp_path: Path) -> None:
+    d = tmp_path / "secrets.toml"
+    d.mkdir()
+    with pytest.raises(ConfigError, match="目录"):
+        load_secrets(d)
+
+
+def test_non_utf8_file(tmp_path: Path) -> None:
+    p = tmp_path / "secrets.toml"
+    p.write_bytes('[gemini]\napi_key = "中文"\n'.encode("gbk"))
+    p.chmod(0o600)
+    with pytest.raises(ConfigError, match="UTF-8"):
+        load_secrets(p)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows 依赖目录 ACL")
+def test_rejects_world_readable_secrets(tmp_path: Path) -> None:
+    p = _write_secrets(tmp_path)
+    p.chmod(0o644)
+    with pytest.raises(ConfigError, match="权限过宽"):
+        load_secrets(p)
 
 
 def test_missing_file(tmp_path: Path) -> None:

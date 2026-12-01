@@ -47,3 +47,43 @@ def test_formatter_masks_exception_traceback() -> None:
 
         record = logging.LogRecord("t", logging.ERROR, __file__, 1, "failed", None, sys.exc_info())
     assert "leaky-secret-123" not in fmt.format(record)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"access_token": "tok_abcdef123456"}',
+        "token: tok_abcdef123456",
+        "app_secret = 'tok_abcdef123456'",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+        "Authorization: Bearer abcdefghijklmnopqrstuvwxyz",
+        "proxy=http://user:tok_abcdef123456@1.2.3.4:8080",
+        "https://bob:tok_abcdef123456@relay.example.com/v1",
+        "using sk-proj_abcdefghijklmnop1234",
+    ],
+)
+def test_pattern_rules_mask_unregistered_credentials(text: str) -> None:
+    out = redact(text)
+    assert "tok_abcdef123456" not in out
+    assert "dXNlcjpwYXNzd29yZA" not in out
+    assert "abcdefghijklmnopqrstuvwxyz" not in out
+    assert "sk-proj_abcdefghijklmnop1234" not in out
+
+
+def test_normal_text_untouched() -> None:
+    text = "[ok] wechat: 已配置；密钥文件: C:/Users/a/.inkloop/secrets.toml"
+    assert redact(text) == text
+
+
+def test_formatter_does_not_leave_unredacted_cache() -> None:
+    register_secret("leaky-secret-456")
+    fmt = RedactingFormatter("%(message)s")
+    try:
+        raise ValueError("boom leaky-secret-456")
+    except ValueError:
+        import sys
+
+        record = logging.LogRecord("t", logging.ERROR, __file__, 1, "failed", None, sys.exc_info())
+    fmt.format(record)
+    # 另一个普通 formatter 复用 record 时，不能拿到我们缓存的未脱敏堆栈
+    assert record.exc_text is None
