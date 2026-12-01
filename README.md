@@ -45,6 +45,17 @@ uv run inkloop doctor
 - 程序拒绝加载位于 git 仓库内的密钥文件。
 - 提交前 gitleaks 扫描，CI 再扫一次。
 
+## 开发：本地一键验证
+
+```bash
+uv run python scripts/verify.py          # 与 CI 相同的全部检查
+uv run python scripts/verify.py --fast   # 只做静态检查
+```
+
+依次检查：格式、lint（ruff 扩展规则）、mypy strict、架构契约（import-linter）、项目 AST 规则、
+个人数据守卫、测试与覆盖率（全量 ≥ 90%）、密钥扫描。PR 还会额外检查改动行覆盖率 ≥ 90%，
+以及"改代码必须带测试、修 bug 必须带回归测试"。
+
 ## 开发：审查与自动合并
 
 每个 PR 都要过三道关，全部通过后**自动合并**（squash）。自动合并用的是 GitHub 原生的 auto-merge：仓库已开启 "Allow auto-merge"，开 PR 的人（或 agent）在 PR 上启用后，GitHub 会在所有必需检查和审批满足时自动执行合并，不需要额外的合并 workflow。
