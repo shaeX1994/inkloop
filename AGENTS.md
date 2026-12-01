@@ -50,6 +50,13 @@ uv run inkloop doctor         # 自检配置（不输出密钥）
 - 被审查判为高风险、转人工审批的 PR，通知仓库所有者处理。
 - commit message 用中文，说明"为什么"。
 
+## 会话交接（每次会话）
+
+- **开始**：先读 [`progress.md`](progress.md)，并用 GitHub 核对其中的"当前状态"，从"下一步"第一条开始。
+- **结束前**：按 `session-handoff` skill（`.claude/skills/session-handoff/`）更新 `progress.md`。
+- 交接只写结构化事实与指针，不贴对话原文，不写个人资料的具体内容。
+- 后续会用 Claude Code hook 强制执行（会话开始注入 `progress.md`，结束时检查是否更新），见 `docs/quality.md`。
+
 ## 经验沉淀（每次合并后）
 
 写代码前先看 [`brain/index.md`](brain/index.md)：这里是过往代码审查里踩过的坑。
