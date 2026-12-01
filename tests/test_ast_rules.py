@@ -94,3 +94,8 @@ def test_waiver_requires_rule_and_reason() -> None:
 
 def test_repository_is_clean() -> None:
     assert rules.main([]) == 0
+
+
+def test_waiver_must_be_a_real_comment() -> None:
+    src = 'message = "# ast-ok: AST001 理由"; reveal = key.get_secret_value\n'
+    assert _codes("src/inkloop/core/x.py", src) == ["AST001"]

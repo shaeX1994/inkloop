@@ -84,3 +84,35 @@ def test_main_reads_changed_files_from_git(
     assert "HYG002" in capsys.readouterr().out
     monkeypatch.setenv("PR_BODY", "no-test: 演示")
     assert hyg.main(["--base", base]) == 0
+
+
+def test_worktree_changes_are_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _git(tmp_path, "config", "user.email", "t@example.com")
+    _git(tmp_path, "config", "user.name", "t")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "base")
+    base = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PR_TITLE", "feat: x")
+    monkeypatch.setenv("PR_BODY", "")
+
+    (tmp_path / "src" / "a.py").write_text("x = 2\n", encoding="utf-8")  # 未提交的代码改动
+    assert hyg.main(["--base", base]) == 0  # CI 模式只看提交，HEAD 与 base 相同
+    assert hyg.main(["--base", base, "--include-worktree"]) == 1  # 本地模式能发现
+    assert "HYG001" in capsys.readouterr().out
+
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
+    assert hyg.main(["--base", base, "--include-worktree"]) == 0  # 新建未跟踪的测试也算
+
+    _git(tmp_path, "add", "src/a.py")  # 暂存区改动同样计入
+    assert hyg.main(["--base", base, "--include-worktree"]) == 0

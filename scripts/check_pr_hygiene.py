@@ -40,6 +40,23 @@ def check(
     return problems
 
 
+def _git_names(args: list[str]) -> list[str]:
+    out = subprocess.run(  # noqa: S603 - 参数固定
+        ["git", "-c", "core.quotePath=false", *args],  # noqa: S607
+        check=True,
+        capture_output=True,
+    ).stdout
+    return [p for p in out.decode("utf-8", errors="replace").split("\0") if p]
+
+
+def worktree_files(diff_filter: str | None = None) -> list[str]:
+    """尚未提交的改动：暂存区、工作区，以及新建但未跟踪的文件。"""
+    flt = [f"--diff-filter={diff_filter}"] if diff_filter else []
+    files = _git_names(["diff", "--name-only", "-z", *flt, "HEAD"])  # 暂存区 + 工作区
+    files += _git_names(["ls-files", "--others", "--exclude-standard", "-z"])  # 未跟踪即新增
+    return files
+
+
 def changed_files(base: str, diff_filter: str | None = None) -> list[str]:
     args = ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z"]
     if diff_filter:
@@ -55,12 +72,17 @@ def changed_files(base: str, diff_filter: str | None = None) -> list[str]:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", required=True)
+    parser.add_argument(
+        "--include-worktree", action="store_true", help="本地使用：把未提交的改动也算进去"
+    )
     args = parser.parse_args(argv)
+    changed = changed_files(args.base)
+    tests_kept = changed_files(args.base, diff_filter="ACMR")
+    if args.include_worktree:
+        changed = sorted({*changed, *worktree_files()})
+        tests_kept = sorted({*tests_kept, *worktree_files(diff_filter="ACMR")})
     problems = check(
-        os.environ.get("PR_TITLE", ""),
-        os.environ.get("PR_BODY", ""),
-        changed_files(args.base),
-        changed_files(args.base, diff_filter="ACMR"),
+        os.environ.get("PR_TITLE", ""), os.environ.get("PR_BODY", ""), changed, tests_kept
     )
     for p in problems:
         print(p)

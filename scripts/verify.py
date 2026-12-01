@@ -49,7 +49,14 @@ def pr_checks(*, with_tests: bool) -> list[tuple[str, list[str]]]:
     checks = [
         (
             "PR 卫生（相对 origin/main）",
-            [sys.executable, "-I", "scripts/check_pr_hygiene.py", "--base", BASE_REF],
+            [
+                sys.executable,
+                "-I",
+                "scripts/check_pr_hygiene.py",
+                "--base",
+                BASE_REF,
+                "--include-worktree",  # 本地验证时改动通常还没提交
+            ],
         )
     ]
     if with_tests:

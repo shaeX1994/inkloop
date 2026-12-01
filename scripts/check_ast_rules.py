@@ -19,8 +19,10 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
 import sys
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -102,19 +104,26 @@ def _is_empty_handler(handler: ast.ExceptHandler) -> bool:
     )
 
 
+def _comments_by_line(source: str) -> dict[int, str]:
+    """用词法分析取出真正的注释（不会把字符串里的 '# ast-ok' 当成注释）。"""
+    comments: dict[int, str] = {}
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type == tokenize.COMMENT:
+            comments[tok.start[0]] = tok.string
+    return comments
+
+
 class _Checker(ast.NodeVisitor):
-    def __init__(self, rel_path: str, lines: list[str], tree: ast.AST) -> None:
+    def __init__(self, rel_path: str, comments: dict[int, str], tree: ast.AST) -> None:
         self.rel_path = rel_path
-        self.lines = lines
+        self.comments = comments
         self.found: list[Violation] = []
         self.func_stack: list[str] = []
         self.httpx_modules, self.imported = _collect_aliases(tree)
 
     def _waived(self, line: int, rule: str) -> bool:
-        if 1 <= line <= len(self.lines):
-            m = _WAIVER.search(self.lines[line - 1])
-            return bool(m and m.group(1) == rule)
-        return False
+        m = _WAIVER.search(self.comments.get(line, ""))
+        return bool(m and m.group(1) == rule)
 
     def _add(self, node: ast.AST, rule: str, message: str) -> None:
         line = getattr(node, "lineno", 0)
@@ -156,7 +165,7 @@ class _Checker(ast.NodeVisitor):
 
 def check_source(rel_path: str, source: str) -> list[Violation]:
     tree = ast.parse(source, filename=rel_path)
-    checker = _Checker(rel_path, source.splitlines(), tree)
+    checker = _Checker(rel_path, _comments_by_line(source), tree)
     checker.visit(tree)
     return checker.found
 
