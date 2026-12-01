@@ -120,10 +120,10 @@ class Settings(_Strict):
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
-    # Windows 上打开目录抛 PermissionError 而不是 IsADirectoryError，先显式判断
-    if path.is_dir():
-        raise ConfigError(f"配置路径是目录而不是文件: {path}")
     try:
+        # Windows 上打开目录抛 PermissionError 而不是 IsADirectoryError，先显式判断
+        if path.is_dir():
+            raise IsADirectoryError(path)
         with path.open("rb") as f:
             return tomllib.load(f)
     except FileNotFoundError as e:
@@ -199,8 +199,14 @@ def _check_permissions(path: Path) -> None:
 def _safe_error(e: Exception) -> str:
     errors = getattr(e, "errors", None)
     if callable(errors):
-        locs = [".".join(str(x) for x in err.get("loc", ())) for err in errors()]
-        return "问题字段: " + ", ".join(locs)
+        parts: list[str] = []
+        for err in errors():
+            loc = [str(x) for x in err.get("loc", ())]
+            if err.get("type") == "extra_forbidden" and loc:
+                # 未知字段名来自用户文件，可能误填了凭据，不回显
+                loc[-1] = "<未知字段>"
+            parts.append(".".join(loc))
+        return "问题字段: " + ", ".join(parts)
     return e.__class__.__name__
 
 

@@ -1,8 +1,16 @@
-# 在默认规则基础上，放行测试中故意构造的假凭据（用于验证脱敏）。
-# 只放行 tests/ 目录；其他位置的任何疑似密钥仍会拦截。
+# 沿用 gitleaks 默认规则。只按"值"精确放行测试里故意构造的假凭据（用于验证脱敏），
+# 不按路径放行：tests/ 中出现任何其他疑似凭据仍会被拦截。
 [extend]
 useDefault = true
 
 [allowlist]
-description = "测试夹具中的假凭据"
-paths = ['''^tests/''']
+description = "测试夹具中的已知假凭据"
+regexes = [
+  '''tok_abcdef123456''',
+  '''dXNlcjpwYXNzd29yZA==''',
+  '''relaypass123''',
+  '''sk-proj_abcdefghijklmnop1234''',
+  '''abcdefghijklmnopqrstuvwxyz''',
+  '''gemini-real-key-should-never-leak''',
+  '''AIzaA{35}''',
+]

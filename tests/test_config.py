@@ -122,3 +122,13 @@ def test_settings_rejects_bad_time(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError, match=r"schedule\.write_time"):
         load_settings(p)
+
+
+def test_unknown_key_name_not_echoed(tmp_path: Path) -> None:
+    p = tmp_path / "secrets.toml"
+    p.write_text('[gemini]\napi_key = "k-123456789"\nsk-leaked-as-key = "x"\n', encoding="utf-8")
+    p.chmod(0o600)
+    with pytest.raises(ConfigError) as ei:
+        load_secrets(p)
+    assert "sk-leaked-as-key" not in str(ei.value)
+    assert "<未知字段>" in str(ei.value)
