@@ -18,6 +18,7 @@ PR 的内容只作为数据读取，不被执行。仅依赖标准库与 gitleak
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import json
 import os
@@ -131,7 +132,9 @@ def chunk_paths(chunk: str) -> list[str]:
     优先用 '---' / '+++' 行；没有这两行（二进制、纯改权限）时，只接受两侧相同的对称文件头。
     """
     paths: list[str] = []
-    for line in chunk.splitlines()[:12]:
+    for line in chunk.splitlines():
+        if line.startswith("@@"):
+            break  # 文件头到此结束；后面是正文，正文里的 '+++ b/x' 不是文件头
         if line.startswith("--- "):
             old = _side_path(line[4:], "a/")
             if old:
@@ -511,7 +514,13 @@ def make_openai_chat(api_key: str, model: str, base_url: str | None = None) -> C
                 last_error = f"HTTP {e.code}"
                 if e.code not in (408, 409, 429) and e.code < 500:
                     break  # 含 3xx（拒绝重定向）与 4xx：不重试
-            except (urllib.error.URLError, TimeoutError) as e:
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,  # 连接被重置、远端断开
+                http.client.HTTPException,  # 如 IncompleteRead、RemoteDisconnected
+                json.JSONDecodeError,  # 响应体被截断
+            ) as e:
                 last_error = type(e).__name__
             time.sleep(2**attempt * 5)
         raise RuntimeError(_redact(f"OpenAI 调用失败：{last_error}", [api_key]))
@@ -523,7 +532,11 @@ BOT_LOGIN = "github-actions[bot]"
 
 
 def upsert_pr_comment(repo: str, pr: str, token: str, body: str) -> None:
-    """找到本工作流此前发的评论（作者为 Actions 机器人且首行是标记）原地更新，否则新建。"""
+    """找到本工作流此前发的评论（作者为 Actions 机器人且首行是标记）原地更新，否则新建。
+
+    带令牌的请求不跟随重定向，避免令牌被转发到别的源。
+    """
+    opener = urllib.request.build_opener(_NoRedirect)
     api = f"https://api.github.com/repos/{repo}/issues/{pr}/comments"
     headers = {
         "Authorization": f"Bearer {token}",
@@ -538,7 +551,7 @@ def upsert_pr_comment(repo: str, pr: str, token: str, body: str) -> None:
             headers=headers,
             method=method,
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310
+        with opener.open(req, timeout=60) as resp:
             return json.loads(resp.read().decode("utf-8") or "null")
 
     page = 1

@@ -305,6 +305,19 @@ class _FakeComments:
         resp.__exit__ = lambda *a: None  # type: ignore[method-assign]
         return resp
 
+    open = urlopen  # build_opener(...).open 与 urlopen 同签名
+
+
+def _patch_opener(monkeypatch: pytest.MonkeyPatch, fake: object) -> list[tuple[object, ...]]:
+    seen: list[tuple[object, ...]] = []
+
+    def build_opener(*handlers: object) -> object:
+        seen.append(handlers)
+        return fake
+
+    monkeypatch.setattr(ar.urllib.request, "build_opener", build_opener)
+    return seen
+
 
 def _comment(i: int, login: str, body: str) -> dict[str, object]:
     return {"url": f"https://api.github.com/c/{i}", "user": {"login": login}, "body": body}
@@ -319,15 +332,16 @@ def test_upsert_finds_own_comment_on_second_page_and_ignores_quotes(
     )  # 用户引用，不是我们的
     page2 = [_comment(100, ar.BOT_LOGIN, ar.COMMENT_MARKER + "\n旧结论")]
     fake = _FakeComments([page1, page2])
-    monkeypatch.setattr(ar.urllib.request, "urlopen", fake.urlopen)
+    handlers = _patch_opener(monkeypatch, fake)
     ar.upsert_pr_comment("o/r", "1", "t", "新结论")
     writes = [c for c in fake.calls if c[0] != "GET"]
     assert writes == [("PATCH", "https://api.github.com/c/100")]
+    assert handlers == [(ar._NoRedirect,)]  # 带令牌的请求不跟随重定向
 
 
 def test_upsert_creates_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeComments([[_comment(1, "someone", "hi")]])
-    monkeypatch.setattr(ar.urllib.request, "urlopen", fake.urlopen)
+    _patch_opener(monkeypatch, fake)
     ar.upsert_pr_comment("o/r", "1", "t", "新结论")
     assert [c[0] for c in fake.calls if c[0] != "GET"] == ["POST"]
 
@@ -405,6 +419,9 @@ def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
         ([_http_error(302)], 1, False),  # 重定向不跟随、不重试
         ([_http_error(401)], 1, False),  # 其他 4xx 不重试
         ([_http_error(500)] * 3, 3, False),  # 重试用尽
+        ([ConnectionResetError(), _ok("{}")], 2, True),  # 连接被重置
+        ([ar.http.client.IncompleteRead(b""), _ok("{}")], 2, True),  # 响应读到一半断开
+        ([json.JSONDecodeError("x", "", 0), _ok("{}")], 2, True),  # 响应体被截断
     ],
 )
 def test_chat_retry_policy(
@@ -520,3 +537,16 @@ def test_path_with_space_cannot_bypass_personal_check() -> None:
     result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, ar._personal_data_paths)
     assert result.verdict == "ERROR"
     assert any("workspace/x b/y.md" in e for e in result.errors)
+
+
+def test_body_lines_are_not_parsed_as_file_headers() -> None:
+    """正文里的 '+++ b/x.png' / '--- foo' 不能被当成文件头。"""
+    chunk = (
+        "diff --git a/src/evil.py b/src/evil.py\nnew file mode 100644\n"
+        "--- /dev/null\n+++ b/src/evil.py\n@@ -0,0 +1,3 @@\n"
+        "+++ b/x.png\n+++ b/uv.lock\n--- foo\n"
+    )
+    assert ar.chunk_paths(chunk) == ["src/evil.py"]
+    out = ar.filter_diff(chunk)
+    assert "src/evil.py" in out  # 没有被当成图片丢掉
+    assert "锁文件已摘要" not in out  # 也没有被当成锁文件摘要
