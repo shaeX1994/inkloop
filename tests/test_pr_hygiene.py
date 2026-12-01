@@ -116,3 +116,32 @@ def test_worktree_changes_are_counted(
 
     _git(tmp_path, "add", "src/a.py")  # 暂存区改动同样计入
     assert hyg.main(["--base", base, "--include-worktree"]) == 0
+
+
+def test_test_deleted_in_worktree_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _git(tmp_path, "config", "user.email", "t@example.com")
+    _git(tmp_path, "config", "user.name", "t")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "base")
+    base = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (tmp_path / "src" / "a.py").write_text("x = 2\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "code + test")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PR_TITLE", "feat: x")
+    monkeypatch.setenv("PR_BODY", "")
+    assert hyg.main(["--base", base, "--include-worktree"]) == 0
+
+    (tmp_path / "tests" / "test_a.py").unlink()  # 本地又把测试删了
+    assert hyg.main(["--base", base, "--include-worktree"]) == 1

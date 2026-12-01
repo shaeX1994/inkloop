@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 _FIX_TITLE = re.compile(r"^fix(\([^)]*\))?!?:", re.IGNORECASE)
 # 理由必须和 no-test: 在同一行（只允许水平空白），不能借用下一行的内容
@@ -80,7 +81,10 @@ def main(argv: list[str]) -> int:
     tests_kept = changed_files(args.base, diff_filter="ACMR")
     if args.include_worktree:
         changed = sorted({*changed, *worktree_files()})
-        tests_kept = sorted({*tests_kept, *worktree_files(diff_filter="ACMR")})
+        # 以工作区的实际状态为准：已提交过、但在工作区被删掉的测试不算
+        tests_kept = sorted(
+            p for p in {*tests_kept, *worktree_files(diff_filter="ACMR")} if Path(p).is_file()
+        )
     problems = check(
         os.environ.get("PR_TITLE", ""), os.environ.get("PR_BODY", ""), changed, tests_kept
     )
