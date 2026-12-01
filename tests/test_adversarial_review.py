@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -46,6 +47,14 @@ def test_select_lenses(lines: int, files: int, expected: list[str]) -> None:
     assert [lens.key for lens in ar.select_lenses(lines, files)] == expected
 
 
+def _ok_scan(_: str) -> list[str]:
+    return []
+
+
+def _no_personal(_: list[str]) -> list[str]:
+    return []
+
+
 def test_parse_findings_normalizes_and_ids() -> None:
     text = json.dumps(
         {
@@ -56,18 +65,52 @@ def test_parse_findings_normalizes_and_ids() -> None:
                     "description": "boom",
                     "recommendation": "fix",
                 },
-                {"severity": "weird", "description": "meh"},
-                {"severity": "low", "description": ""},
+                {"severity": "low", "location": "", "description": "meh", "recommendation": ""},
             ]
         }
     )
     fs = ar.parse_findings(text, "skeptic")
-    assert [(f.id, f.severity) for f in fs] == [("S1", "high"), ("S2", "medium")]
+    assert [(f.id, f.severity) for f in fs] == [("S1", "high"), ("S2", "low")]
 
 
 def test_parse_findings_accepts_code_fence() -> None:
-    fs = ar.parse_findings('```json\n{"findings": []}\n```', "architect")
-    assert fs == []
+    assert ar.parse_findings('```json\n{"findings": []}\n```', "architect") == []
+
+
+_BASE = {"severity": "high", "description": "x", "location": "", "recommendation": ""}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{}",  # 缺 findings 不等于没有发现
+        '{"findings": null}',
+        '{"findings": ["oops"]}',
+        json.dumps({"findings": [{**_BASE, "severity": "weird"}]}),
+        json.dumps({"findings": [{**_BASE, "description": ""}]}),
+        '{"findings": [{"severity": "high", "location": "", "recommendation": ""}]}',
+        "not json",
+        "[]",
+    ],
+)
+def test_malformed_findings_raise(text: str) -> None:
+    with pytest.raises(ar.ReviewProtocolError):
+        ar.parse_findings(text, "skeptic")
+
+
+@pytest.mark.parametrize(
+    "decisions",
+    [
+        [{"id": "S1", "accept": "false"}],  # 字符串不是布尔
+        [{"id": "S1", "accept": None}],
+        [{"id": "S1", "accept": True}, {"id": "S1", "accept": False}],  # 重复
+        [{"id": "S1", "accept": True}, {"id": "X9", "accept": True}],  # 未知编号
+        [],  # 漏判
+    ],
+)
+def test_malformed_decisions_raise(decisions: list[object]) -> None:
+    with pytest.raises(ar.ReviewProtocolError):
+        ar.parse_decisions(json.dumps({"decisions": decisions}), ["S1"])
 
 
 def _finding(fid: str, sev: str) -> object:
@@ -76,10 +119,11 @@ def _finding(fid: str, sev: str) -> object:
 
 def test_verdicts() -> None:
     high, low = _finding("S1", "high"), _finding("S2", "low")
-    assert ar.decide_verdict([low], {}, []) == "PASS"
-    assert ar.decide_verdict([high], {}, []) == "REJECT"  # 主审未判断 → 保守接受
-    rejected = {"S1": ar.Decision("S1", False, "误报")}
-    assert ar.decide_verdict([high, low], rejected, []) == "CONTESTED"
+    accept = {"S1": ar.Decision("S1", True, ""), "S2": ar.Decision("S2", True, "")}
+    reject = {"S1": ar.Decision("S1", False, "误报"), "S2": ar.Decision("S2", True, "")}
+    assert ar.decide_verdict([low], {"S2": accept["S2"]}, []) == "PASS"
+    assert ar.decide_verdict([high, low], accept, []) == "REJECT"
+    assert ar.decide_verdict([high, low], reject, []) == "CONTESTED"
     assert ar.decide_verdict([], {}, ["boom"]) == "ERROR"
 
 
@@ -90,6 +134,7 @@ def test_run_review_end_to_end_with_fake_model() -> None:
         system = messages[0]["content"]
         calls.append(system[:6])
         if "主审" in system:
+            assert "被审查的 diff" in messages[1]["content"]  # 主审能看到代码
             return json.dumps({"decisions": [{"id": "S1", "accept": True, "reason": "真实问题"}]})
         return json.dumps(
             {
@@ -104,29 +149,120 @@ def test_run_review_end_to_end_with_fake_model() -> None:
             }
         )
 
-    result = ar.run_review("意图", "原则", _file_diff("src/a.py", 5), fake_chat)
+    result = ar.run_review(
+        "意图", "原则", _file_diff("src/a.py", 5), fake_chat, _ok_scan, _no_personal
+    )
     assert result.verdict == "REJECT"
     assert len(calls) == 2  # 1 个审查员 + 1 次主审
-    body = ar.render_comment(result, "test-model")
-    assert ar.COMMENT_MARKER in body and "REJECT" in body and "泄露密钥" in body
+    body = ar.render_comment(result, "test-model", "abcdef1234")
+    assert body.startswith(ar.COMMENT_MARKER)
+    assert "REJECT" in body and "泄露密钥" in body and "abcdef1" in body
+
+
+def test_malformed_reviewer_output_is_error_not_pass() -> None:
+    result = ar.run_review("i", "p", _file_diff("a.py", 3), lambda _: "{}", _ok_scan, _no_personal)
+    assert result.verdict == "ERROR"
 
 
 def test_reviewer_failure_is_error() -> None:
     def broken(_: list[dict[str, str]]) -> str:
         raise RuntimeError("down")
 
-    assert ar.run_review("i", "p", _file_diff("a.py", 3), broken).verdict == "ERROR"
+    assert (
+        ar.run_review("i", "p", _file_diff("a.py", 3), broken, _ok_scan, _no_personal).verdict
+        == "ERROR"
+    )
 
 
 def test_empty_diff_passes_without_calls() -> None:
     def never(_: list[dict[str, str]]) -> str:
         raise AssertionError("不应调用模型")
 
-    assert ar.run_review("i", "p", _file_diff("uv.lock", 3), never).verdict == "PASS"
+    result = ar.run_review("i", "p", _file_diff("uv.lock", 3), never, _ok_scan, _no_personal)
+    assert result.verdict == "PASS"
+
+
+def _never_chat(_: list[dict[str, str]]) -> str:
+    raise AssertionError("不应向外部模型发送任何内容")
+
+
+def test_oversized_diff_is_error_without_sending(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ar, "MAX_DIFF_CHARS", 200)
+    result = ar.run_review("i", "p", _file_diff("a.py", 100), _never_chat, _ok_scan, _no_personal)
+    assert result.verdict == "ERROR"
+    assert "拆分" in result.errors[0]
+
+
+def test_secret_in_material_blocks_sending() -> None:
+    seen: list[str] = []
+
+    def scan(material: str) -> list[str]:
+        seen.append(material)
+        return ["第 3 行：generic-api-key"]
+
+    diff = _file_diff("a.py", 3) + "-OLD_KEY=deleted-line-secret\n"
+    result = ar.run_review("PR 描述", "p", diff, _never_chat, scan, _no_personal)
+    assert result.verdict == "ERROR"
+    assert "未向外部模型发送" in result.errors[0]
+    assert "PR 描述" in seen[0] and "deleted-line-secret" in seen[0]  # 扫的是实际要发出的全部材料
+    assert "deleted-line-secret" not in ar.render_comment(result, "m")  # 报告不含原文
+
+
+def test_personal_data_path_blocks_sending() -> None:
+    result = ar.run_review(
+        "i",
+        "p",
+        _file_diff("workspace/topics.csv", 2),
+        _never_chat,
+        _ok_scan,
+        ar._personal_data_paths,
+    )
+    assert result.verdict == "ERROR"
+    assert any("workspace/topics.csv" in e for e in result.errors)
+
+
+def test_scanner_failure_is_error() -> None:
+    def broken_scan(_: str) -> list[str]:
+        raise RuntimeError("未找到 gitleaks")
+
+    result = ar.run_review("i", "p", _file_diff("a.py", 3), _never_chat, broken_scan, _no_personal)
+    assert result.verdict == "ERROR"
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="需要 gitleaks")
+def test_gitleaks_scan_detects_and_redacts() -> None:
+    scan = ar.gitleaks_scan(None)
+    key = "AIzaSy" + "D-1234567890abcdefghijklmnopqrstu"
+    hits = scan(f"line1\nGOOGLE_KEY={key}\n")
+    assert hits and all(key not in h for h in hits)
+    assert scan("nothing here\n") == []
+
+
+@pytest.mark.parametrize("url", ["http://api.openai.com/v1", "ftp://x/v1", "https:///v1"])
+def test_endpoint_must_be_https(url: str) -> None:
+    with pytest.raises(ValueError, match="https"):
+        ar.make_openai_chat("sk-test", "m", url)
+
+
+def test_redirects_are_not_followed() -> None:
+    handler = ar._NoRedirect()
+    assert handler.redirect_request() is None
 
 
 def test_redact() -> None:
     assert ar._redact("key sk-abc123 here", ["sk-abc123"]) == "key *** here"
+
+
+def test_main_fork_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for k in ("GITHUB_TOKEN", "GITHUB_STEP_SUMMARY", "GITHUB_REPOSITORY", "PR_NUMBER"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("IS_FORK", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-be-used")
+    assert ar.main() == 1
+    out = capsys.readouterr().out
+    assert "verdict=ERROR" in out and "fork" in out
 
 
 def test_main_without_key_fails_closed(
@@ -138,7 +274,58 @@ def test_main_without_key_fails_closed(
         "GITHUB_STEP_SUMMARY",
         "GITHUB_REPOSITORY",
         "PR_NUMBER",
+        "IS_FORK",
     ):
         monkeypatch.delenv(k, raising=False)
     assert ar.main() == 1
     assert "verdict=ERROR" in capsys.readouterr().out
+
+
+class _FakeComments:
+    """模拟 GitHub 评论接口：记录 PATCH / POST，支持分页。"""
+
+    def __init__(self, pages: list[list[dict[str, object]]]) -> None:
+        self.pages = pages
+        self.calls: list[tuple[str, str]] = []
+
+    def urlopen(self, req: object, timeout: int = 0) -> object:
+        import io
+        import urllib.parse
+
+        url, method = req.full_url, req.get_method()  # type: ignore[attr-defined]
+        self.calls.append((method, url))
+        if method == "GET":
+            page = int(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["page"][0])
+            data = self.pages[page - 1] if page <= len(self.pages) else []
+        else:
+            data = {}
+        resp = io.BytesIO(json.dumps(data).encode("utf-8"))
+        resp.__enter__ = lambda: resp  # type: ignore[method-assign]
+        resp.__exit__ = lambda *a: None  # type: ignore[method-assign]
+        return resp
+
+
+def _comment(i: int, login: str, body: str) -> dict[str, object]:
+    return {"url": f"https://api.github.com/c/{i}", "user": {"login": login}, "body": body}
+
+
+def test_upsert_finds_own_comment_on_second_page_and_ignores_quotes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page1 = [_comment(i, "someone", "filler") for i in range(99)]
+    page1.append(
+        _comment(99, "someone", f"引用一下 {ar.COMMENT_MARKER} 这个标记")
+    )  # 用户引用，不是我们的
+    page2 = [_comment(100, ar.BOT_LOGIN, ar.COMMENT_MARKER + "\n旧结论")]
+    fake = _FakeComments([page1, page2])
+    monkeypatch.setattr(ar.urllib.request, "urlopen", fake.urlopen)
+    ar.upsert_pr_comment("o/r", "1", "t", "新结论")
+    writes = [c for c in fake.calls if c[0] != "GET"]
+    assert writes == [("PATCH", "https://api.github.com/c/100")]
+
+
+def test_upsert_creates_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeComments([[_comment(1, "someone", "hi")]])
+    monkeypatch.setattr(ar.urllib.request, "urlopen", fake.urlopen)
+    ar.upsert_pr_comment("o/r", "1", "t", "新结论")
+    assert [c[0] for c in fake.calls if c[0] != "GET"] == ["POST"]
