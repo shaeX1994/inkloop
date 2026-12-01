@@ -70,11 +70,12 @@ def test_render_groups_inline_by_file_and_sorts_lines() -> None:
 def test_author_replies_kept_and_labeled() -> None:
     inline = [
         rd.Comment("me", "不修：这是误报", path="a.py", line=3, is_author_reply=True),
-        rd.Comment("coderabbitai[bot]", "问题", path="a.py", line=3),
+        rd.Comment("coderabbitai[bot]", "FINDING-XYZ", path="a.py", line=3),
     ]
     out = rd.render_digest("o/r", 1, "t", [], inline, [])
     assert "me（作者回复）" in out
-    assert out.index("问题") < out.index("不修：这是误报")  # 同一行先列问题再列回复
+    # 用唯一字符串定位：同一行先列问题再列回复
+    assert out.index("FINDING-XYZ") < out.index("不修：这是误报")
 
 
 def test_bodies_and_title_are_quoted_as_data() -> None:
@@ -124,3 +125,10 @@ def test_out_creates_parent_dirs(monkeypatch: object, tmp_path: Path) -> None:
     out = tmp_path / "nested" / "dir" / "pr1.md"
     assert rd.main(["1", "--out", str(out)]) == 0
     assert out.read_text(encoding="utf-8") == "digest"
+
+
+def test_code_fences_stay_paired() -> None:
+    raw = "问题说明\n```python\nx = 1\n```\n后续说明"
+    out = rd.clean_body(raw)
+    assert out.count("```") == 2
+    assert out.endswith("后续说明")

@@ -57,8 +57,8 @@ _PROMPT_SUMMARY = re.compile(
 # 只删除整行就是界面标签的行，不按子串误删正文
 _NOISE_LINE = re.compile(
     r"^\s*(-\s*\[\s*\]\s*)?(prompt for ai agents|prompt to fix( all issues| issue)?|"
-    r"ask coderabbit to fix comments on this review|\[view security blast radius\]\(.*\)|"
-    r"```|~~~\s*\w*)\s*$",
+    r"ask coderabbit to fix comments on this review|\[view security blast radius\]\(.*\))\s*$",
+    # 代码围栏不删：只删一半会让后面的正文被渲染成代码
     re.IGNORECASE,
 )
 
