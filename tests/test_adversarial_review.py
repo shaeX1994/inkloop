@@ -342,7 +342,9 @@ def test_lockfile_changes_are_summarized_not_dropped() -> None:
         '+sdist = { hash = "sha256:abc" }\n'
     )
     out = ar.filter_diff(lock)
-    assert '+version = "9.9.9"' in out and "evil.example.com" in out  # 依赖变更送审
+    kept = out.splitlines()
+    assert '+version = "9.9.9"' in kept  # 依赖变更送审
+    assert '+source = { registry = "https://evil.example.com/simple" }' in kept
     assert "sdist" not in out  # 其余噪声去掉
 
 
@@ -451,3 +453,31 @@ def test_main_publish_failure_fails_check(
     assert "发布失败" in written
     for secret in ("sk-should-not-leak-456", "ghs_token_should_not_leak"):
         assert secret not in captured.out + captured.err + written
+
+
+def test_rename_out_of_workspace_is_blocked(tmp_path: Path) -> None:
+    """把 workspace/ 下的文件改名移出，旧路径和内容也不能被发送。"""
+    import subprocess
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    (tmp_path / "workspace").mkdir()
+    (tmp_path / "workspace" / "notes.md").write_text("私人笔记\n" * 5, encoding="utf-8")
+    git("add", "-f", ".")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (tmp_path / "docs").mkdir()
+    git("mv", "workspace/notes.md", "docs/notes.md")
+    git("commit", "-qm", "rename")
+    head = git("rev-parse", "HEAD")
+
+    diff = ar._git_diff(str(tmp_path), base, head)
+    result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, ar._personal_data_paths)
+    assert result.verdict == "ERROR"
+    assert any("workspace/notes.md" in e for e in result.errors)

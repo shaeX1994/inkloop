@@ -598,6 +598,7 @@ def _git_diff(repo_dir: str, base: str, head: str) -> str:
             "-C",
             repo_dir,
             "diff",
+            "--no-renames",  # 重命名拆成删除 + 新增，旧路径也会出现在文件头里，交给个人数据检查
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
