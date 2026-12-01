@@ -5,7 +5,8 @@ name: Adversarial Review
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    # 不监听 edited：审查机器人会改写 PR 描述，每次都会重新触发审查、重复消耗费用
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
