@@ -17,10 +17,11 @@ import sys
 import tomllib
 from pathlib import Path
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
 
-from inkloop.redaction import register_secret
+from inkloop.redaction import install_record_redaction, register_secret
 
 ENV_SECRETS_FILE = "INKLOOP_SECRETS_FILE"
 ENV_WORKSPACE = "INKLOOP_WORKSPACE"
@@ -92,6 +93,15 @@ class ScheduleSettings(_Strict):
             raise ValueError("write_time 格式应为 HH:MM")
         return v
 
+    @field_validator("timezone")
+    @classmethod
+    def _check_timezone(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("timezone 不是有效的 IANA 时区名，例如 Asia/Shanghai") from None
+        return v
+
 
 class PipelineSettings(_Strict):
     max_pending_review: int = Field(default=3, ge=1)  # 待审积压上限，超过则暂停写新稿
@@ -139,9 +149,14 @@ def _read_toml(path: Path) -> dict[str, Any]:
         ) from None
 
 
+def _is_bare_repo_dir(p: Path) -> bool:
+    return (p / "HEAD").is_file() and (p / "objects").is_dir() and (p / "refs").is_dir()
+
+
 def _find_git_root(start: Path) -> Path | None:
+    """向上查找 git 仓库，包括普通仓库（含 .git）和裸仓库（目录本身就是 git 目录）。"""
     for p in (start, *start.parents):
-        if (p / ".git").exists():
+        if (p / ".git").exists() or _is_bare_repo_dir(p):
             return p
     return None
 
@@ -211,9 +226,15 @@ def _safe_error(e: Exception) -> str:
 
 
 def _register_all(model: BaseModel) -> None:
+    # 一旦有密钥进入进程，就对所有日志记录做脱敏（不依赖调用方配置 formatter）
+    install_record_redaction()
+    _register_fields(model)
+
+
+def _register_fields(model: BaseModel) -> None:
     for name in type(model).model_fields:
         value = getattr(model, name)
         if isinstance(value, SecretStr):
             register_secret(value.get_secret_value())
         elif isinstance(value, BaseModel):
-            _register_all(value)
+            _register_fields(value)

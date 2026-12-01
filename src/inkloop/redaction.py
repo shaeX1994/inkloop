@@ -11,6 +11,7 @@ import logging
 import re
 import threading
 from collections.abc import Callable
+from typing import Any
 
 MASK = "***REDACTED***"
 
@@ -19,6 +20,13 @@ _KEY_NAMES = (
     r"|secret|token|password|passwd"
 )
 
+
+def _mask_value(m: re.Match[str]) -> str:
+    value = m.group(2)
+    quote = value[0] if value[:1] in ('"', "'") else ""
+    return f"{m.group(1)}{quote}{MASK}{quote}"
+
+
 # (模式, 替换函数)。替换时保留键名/前缀，只遮住值，方便排查。
 _RULES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], str]], ...] = (
     # Google / Gemini API key
@@ -26,18 +34,22 @@ _RULES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], str]], ...] = (
     # OpenAI 风格的 key
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), lambda m: MASK),
     # key=value / key: value / "key": "value"（含 JSON、查询参数、YAML）
+    # 带引号的值匹配到对应的结束引号（支持转义），不带引号的值到分隔符为止
     (
-        re.compile(rf"(?i)([\"']?(?:{_KEY_NAMES})[\"']?\s*[=:]\s*[\"']?)([^\"'&\s,}}]+)"),
-        lambda m: f"{m.group(1)}{MASK}",
+        re.compile(
+            r"(?i)([\"']?(?:" + _KEY_NAMES + r")[\"']?\s*[=:]\s*)"
+            r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\s&,;}\"']+)"
+        ),
+        _mask_value,
     ),
     # Authorization 头：Bearer / Basic
     (
         re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/\-]+=*"),
         lambda m: f"{m.group(1)} {MASK}",
     ),
-    # URL 中的 user:password@
+    # URL 中的 user:password@：限定在 authority 内（不跨 / ? #），遮住到最后一个 @ 为止
     (
-        re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@"),
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/?#\s@]*:[^/?#\s]*@"),
         lambda m: f"{m.group(1)}{MASK}@",
     ),
 )
@@ -99,6 +111,38 @@ class RedactingFormatter(logging.Formatter):
             return redact(super().format(record))
         finally:
             record.exc_text = cached
+
+
+_factory_lock = threading.Lock()
+_factory_installed = False
+
+
+def install_record_redaction() -> None:
+    """在日志记录创建时就脱敏，对所有 handler / formatter 生效（包括库使用者自己的配置）。
+
+    幂等：重复调用只安装一次。加载任何密钥时会自动调用。
+    """
+    global _factory_installed
+    with _factory_lock:
+        if _factory_installed:
+            return
+        base_factory = logging.getLogRecordFactory()
+
+        def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+            record = base_factory(*args, **kwargs)
+            try:
+                record.msg = redact(record.getMessage())
+                record.args = None
+            except Exception:  # noqa: S110 - 格式化失败时保留原记录，交给 logging 自己报错
+                pass
+            if record.exc_info and not record.exc_text:
+                record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
+            if record.stack_info:
+                record.stack_info = redact(record.stack_info)
+            return record
+
+        logging.setLogRecordFactory(factory)
+        _factory_installed = True
 
 
 def setup_logging(level: int = logging.INFO) -> None:

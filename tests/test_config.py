@@ -132,3 +132,21 @@ def test_unknown_key_name_not_echoed(tmp_path: Path) -> None:
         load_secrets(p)
     assert "sk-leaked-as-key" not in str(ei.value)
     assert "<未知字段>" in str(ei.value)
+
+
+def test_settings_rejects_bad_timezone(tmp_path: Path) -> None:
+    p = tmp_path / "settings.toml"
+    p.write_text(
+        '[schedule]\ntimezone = "Asia/Shanhai"\n[gemini]\nwriter_model = "m"\n', encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match=r"schedule\.timezone"):
+        load_settings(p)
+
+
+def test_refuses_secrets_inside_bare_repo(tmp_path: Path) -> None:
+    import subprocess
+
+    bare = tmp_path / "repo.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    with pytest.raises(ConfigError, match="git 仓库内"):
+        load_secrets(_write_secrets(bare))

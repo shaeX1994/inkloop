@@ -67,7 +67,7 @@ def tracked_files() -> list[str]:
 def files_in_history_since(base: str) -> list[str]:
     """BASE..HEAD 之间任何一次提交新增或修改过的文件，即使之后又被删除。"""
     return _git_paths(
-        ["log", "-z", "--format=", "--name-only", "--diff-filter=AMR", f"{base}..HEAD"]
+        ["log", "-m", "-z", "--format=", "--name-only", "--diff-filter=AMR", f"{base}..HEAD"]
     )
 
 

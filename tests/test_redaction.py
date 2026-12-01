@@ -87,3 +87,48 @@ def test_formatter_does_not_leave_unredacted_cache() -> None:
     fmt.format(record)
     # 另一个普通 formatter 复用 record 时，不能拿到我们缓存的未脱敏堆栈
     assert record.exc_text is None
+
+
+@pytest.mark.parametrize(
+    ("text", "leak"),
+    [
+        ('{"password": "alpha,beta"}', "beta"),
+        ('{"token": "al\\"pha beta"}', "beta"),
+        ("secret='alpha;beta'", "beta"),
+        ("https://bob:alpha@beta@relay.example.com/v1", "beta"),
+        ("ftp://u:p%40ss@host/path?x=1", "p%40ss"),
+    ],
+)
+def test_full_value_is_masked(text: str, leak: str) -> None:
+    assert leak not in redact(text)
+
+
+def test_url_redaction_does_not_cross_path() -> None:
+    out = redact("https://example.com/a:b@c")  # 路径里的 @ 不是凭据
+    assert out == "https://example.com/a:b@c"
+
+
+def test_record_redaction_covers_plain_handlers() -> None:
+    """库使用者用普通 handler（不调用 setup_logging）时，日志也要脱敏。"""
+    import io
+
+    from inkloop.redaction import install_record_redaction
+
+    install_record_redaction()
+    register_secret("library-secret-789")
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger = logging.getLogger("test.library")
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        logger.warning("value=%s", "library-secret-789")
+        try:
+            raise RuntimeError("boom library-secret-789")
+        except RuntimeError:
+            logger.exception("failed")
+    finally:
+        logger.removeHandler(handler)
+    assert "library-secret-789" not in stream.getvalue()
+    assert MASK in stream.getvalue()
