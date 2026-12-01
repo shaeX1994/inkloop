@@ -1,0 +1,17 @@
+# 运行参数示例。使用时把整个 workspace.example/ 复制为 workspace/（workspace/ 不进 git）。
+
+[schedule]
+write_time = "03:00"          # 每日写稿时间
+timezone = "Asia/Shanghai"
+
+[pipeline]
+max_pending_review = 3        # 待审积压上限，超过则暂停写新稿并提醒
+max_self_revise_rounds = 3    # 自评优化最多轮数
+min_score_gain = 0.2          # 单轮提分低于该值即停止
+
+[gemini]
+writer_model = "gemini-2.5-pro"   # 按你账号实际可用的模型填写
+# judge_model = ""                # 评审模型，建议与写作模型不同
+
+[wechat]
+# proxy = "http://user:pass@your-fixed-ip-host:port"  # 可选：固定出口 IP

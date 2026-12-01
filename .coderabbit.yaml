@@ -1,0 +1,52 @@
+# CodeRabbit 配置：AI 代码审查 + 合并卡口
+# 文档：https://docs.coderabbit.ai/reference/configuration
+language: "zh-CN"
+
+reviews:
+  profile: "assertive"          # 严格模式，问题宁多勿漏
+  high_level_summary: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+
+  # 审查通过才自动 approve；有阻断性问题则 request changes，阻止合并
+  auto_approvals:
+    enabled: true
+    min_blocking_severity: major   # major 及以上的问题阻断合并（更小的问题照常提出，但不卡）
+    approve_on_skipped_review: false
+    max_merge_risk: moderate       # 合并风险高于 moderate 时不自动批准，转人工
+    allow_author_approval: false   # 禁止作者用 @coderabbitai approve 绕过审查
+    overrides:
+      # 安全敏感代码：风险阈值收紧，超过 low 必须人工批准
+      - paths:
+          - "src/inkloop/config.py"
+          - "src/inkloop/redaction.py"
+          - "scripts/check_personal_data.py"
+          - ".github/**"
+          - ".coderabbit.yaml"
+          - ".gitignore"
+        max_merge_risk: low
+
+  path_instructions:
+    - path: "**/*.py"
+      instructions: |
+        这是一个会自动调用外部 API（Gemini、飞书、微信公众号）的无人值守服务，请重点审查：
+        1. 密钥安全：任何密钥都不得以明文出现在日志、异常信息、print、repr、返回值中；
+           密钥必须使用 SecretStr，只在调用外部 API 的那一刻 get_secret_value()。
+        2. 可靠性：外部调用必须有超时、带退避的重试、幂等保护（重复执行不会重复存草稿/重复扣选题），
+           失败要能告警，状态要可从检查点恢复。
+        3. 个人数据：选题、风格指南、范文、数据库只能写入 workspace/，不得进入仓库。
+        4. 类型：保持 mypy strict 可通过，不要用 Any 逃避类型检查。
+        5. Windows 兼容：路径用 pathlib，文件读写显式指定 encoding="utf-8"。
+    - path: "tests/**"
+      instructions: |
+        外部 API 必须全部 mock，测试不得依赖网络或真实密钥。
+        密钥相关功能需要断言"密钥不会出现在输出中"。
+    - path: ".github/workflows/**"
+      instructions: |
+        检查 workflow 权限是否最小化（permissions），第三方 action 是否固定版本，
+        是否存在把 secrets 输出到日志或暴露给 fork PR 的风险。
+
+chat:
+  auto_reply: true
