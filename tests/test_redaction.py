@@ -132,3 +132,24 @@ def test_record_redaction_covers_plain_handlers() -> None:
         logger.removeHandler(handler)
     assert "library-secret-789" not in stream.getvalue()
     assert MASK in stream.getvalue()
+
+
+def test_format_failure_does_not_leak_args(capsys: pytest.CaptureFixture[str]) -> None:
+    import io
+
+    from inkloop.redaction import install_record_redaction
+
+    install_record_redaction()
+    register_secret("format-fail-secret-321")
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    logger = logging.getLogger("test.formatfail")
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        logger.warning("%d", "format-fail-secret-321")  # 参数类型不匹配，格式化失败
+    finally:
+        logger.removeHandler(handler)
+    output = stream.getvalue() + capsys.readouterr().err
+    assert "format-fail-secret-321" not in output
+    assert "格式化失败" in output

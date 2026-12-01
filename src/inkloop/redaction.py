@@ -132,9 +132,10 @@ def install_record_redaction() -> None:
             record = base_factory(*args, **kwargs)
             try:
                 record.msg = redact(record.getMessage())
-                record.args = None
-            except Exception:  # noqa: S110 - 格式化失败时保留原记录，交给 logging 自己报错
-                pass
+            except Exception:
+                # 格式化失败时不保留原始参数，避免后续 handler 重试格式化时把它们原样输出
+                record.msg = "<日志格式化失败，原始内容已隐藏>"
+            record.args = None
             if record.exc_info and not record.exc_text:
                 record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
             if record.stack_info:
