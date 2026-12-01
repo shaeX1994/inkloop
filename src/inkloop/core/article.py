@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -152,12 +153,34 @@ def _format_feedback(feedback: dict[str, Any]) -> str:
     return "\n".join(lines) or "（无具体意见）"
 
 
-def average_score(feedback: dict[str, Any]) -> float:
-    scores = feedback.get("scores")
+DIMENSIONS = ("hook", "geo", "culture", "facts", "prose", "voice", "pace")
+FEEDBACK_LISTS = ("must_fix", "suggestions", "cut")
+SCORE_MIN, SCORE_MAX = 1, 5
+
+
+def validate_feedback(fb: dict[str, Any]) -> dict[str, Any]:
+    """评审结果必须包含全部七项 1–5 的整数分；意见字段是字符串列表。不合格视为评审失败。"""
+    scores = fb.get("scores")
     if not isinstance(scores, dict):
-        return 0.0
-    vals = [float(v) for v in scores.values() if isinstance(v, int | float)]
-    return round(sum(vals) / len(vals), 2) if vals else 0.0
+        raise LLMError("评审结果缺少 scores")
+    clean: dict[str, int] = {}
+    for dim in DIMENSIONS:
+        v = scores.get(dim)
+        if isinstance(v, bool) or not isinstance(v, int) or not SCORE_MIN <= v <= SCORE_MAX:
+            raise LLMError(f"评审分项 {dim} 缺失或不是 1–5 的整数")
+        clean[dim] = v
+    out: dict[str, Any] = {"scores": clean}
+    for key in FEEDBACK_LISTS:
+        items = fb.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+            raise LLMError(f"评审字段 {key} 不是字符串列表")
+        out[key] = items
+    return out
+
+
+def average_score(feedback: dict[str, Any]) -> float:
+    scores: dict[str, int] = feedback["scores"]
+    return round(float(sum(scores.values())) / len(scores), 2)
 
 
 @dataclass
@@ -166,6 +189,10 @@ class Draft:
     score: float
     rounds: int
     history: list[dict[str, Any]]
+    reviewed: bool = True  # False：一次有效评审都没拿到，不能当作定稿
+
+
+Progress = Callable[[dict[str, Any]], None]
 
 
 def write_and_refine(
@@ -177,16 +204,24 @@ def write_and_refine(
     max_rounds: int = 2,
     pass_score: float = 4.0,
     min_gain: float = 0.2,
+    start: Article | None = None,
+    on_progress: Progress | None = None,
 ) -> Draft:
-    """写初稿 → 评审 → 按意见改写，直到达标、提升停滞或用完轮数。返回得分最高的一版。"""
-    article = _generate(writer, build_write_prompt(topic, style_guide))
+    """写初稿 → 评审 → 按意见改写，直到达标、提升停滞或用完轮数。返回得分最高的一版。
+
+    每生成一版、每评审一次都通过 on_progress 报告，调用方据此落检查点；
+    传入 start 时从这份稿件继续（跳过写初稿），用于中断后恢复。
+    """
+    report = on_progress or (lambda _: None)
+    article = start or _generate(writer, build_write_prompt(topic, style_guide))
+    report({"candidate": article.to_dict()})
     best: tuple[float, Article] | None = None
     history: list[dict[str, Any]] = []
     for rnd in range(max_rounds + 1):
         try:
-            fb = judge.judge(JUDGE_SYSTEM, article.to_text())
-        except Exception as e:  # noqa: BLE001 - 评审失败不阻塞出稿：保留当前稿并记入历史
-            log.warning("评审失败，保留当前稿：%s", e)
+            fb = validate_feedback(judge.judge(JUDGE_SYSTEM, article.to_text()))
+        except Exception as e:  # noqa: BLE001 - 评审失败要记录并让调用方决定是否重试，不能静默当作通过
+            log.warning("评审失败：%s", e)
             history.append({"round": rnd, "error": str(e)})
             break
         score = average_score(fb)
@@ -196,15 +231,18 @@ def write_and_refine(
         prev_best = best[0] if best else None
         if best is None or score > best[0]:
             best = (score, article)
-        if score >= pass_score and not fb.get("must_fix") and BODY_MIN <= chars <= BODY_MAX:
+        report({"best": best[1].to_dict(), "score": best[0], "review_history": history})
+        if score >= pass_score and not fb["must_fix"] and BODY_MIN <= chars <= BODY_MAX:
             break
         if prev_best is not None and score - prev_best < min_gain:
             break
         if rnd == max_rounds:
             break
         article = _generate(writer, build_revise_prompt(article, fb))
-    final_score, final = best if best else (0.0, article)
-    return Draft(final, final_score, len(history), history)
+        report({"candidate": article.to_dict()})
+    if best is None:
+        return Draft(article, 0.0, len(history), history, reviewed=False)
+    return Draft(best[1], best[0], len(history), history)
 
 
 def _generate(writer: Writer, prompt: str) -> Article:

@@ -93,12 +93,16 @@ def cmd_daily(_: argparse.Namespace) -> int:
     if secrets.gemini is None or secrets.openai is None:
         log.error("secrets.toml 需要 [gemini] 和 [openai] 两段")
         return 1
-    writer = GeminiWriter(
-        secrets.gemini.api_key, settings.gemini.writer_model, secrets.gemini.base_url
-    )
-    judge = OpenAIJudge(
-        secrets.openai.api_key, settings.openai.judge_model, secrets.openai.base_url
-    )
+    try:
+        writer = GeminiWriter(
+            secrets.gemini.api_key, settings.gemini.writer_model, secrets.gemini.base_url
+        )
+        judge = OpenAIJudge(
+            secrets.openai.api_key, settings.openai.judge_model, secrets.openai.base_url
+        )
+    except ValueError as e:
+        log.error("模型接入配置不合法：%s", e)  # noqa: TRY400 - 配置错误给可读提示即可
+        return 1
     try:
         result = run_daily(
             workspace_path(),
@@ -113,7 +117,8 @@ def cmd_daily(_: argparse.Namespace) -> int:
     except Exception:
         log.exception("每日任务异常退出")
         return 1
-    level = logging.INFO if result.status in {"done", "already_done", "no_topic"} else logging.ERROR
+    ok = {"done", "already_done", "no_topic", "busy"}
+    level = logging.INFO if result.status in ok else logging.ERROR
     log.log(level, "[%s] %s", result.status, result.message)
     return 0 if level == logging.INFO else 2
 

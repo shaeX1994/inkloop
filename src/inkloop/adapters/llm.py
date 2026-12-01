@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import SecretStr
 
-from inkloop.adapters.http import HttpError, request_json
+from inkloop.adapters.http import HttpError, request_json, require_https
 from inkloop.ports import LLMError
 
 log = logging.getLogger(__name__)
@@ -19,7 +19,13 @@ HTTP_BAD_REQUEST, HTTP_NOT_FOUND = 400, 404
 
 
 def _base(url: SecretStr | None, default: str) -> str:
-    return (url.get_secret_value() if url else default).rstrip("/")
+    return require_https(url.get_secret_value()) if url else default
+
+
+def _is_tool_error(body: str) -> bool:
+    """只有明确是联网检索工具不被支持的 400 才降级，其他 400 照常报错。"""
+    low = body.lower()
+    return "google_search" in low or "tool" in low
 
 
 class GeminiWriter:
@@ -52,14 +58,15 @@ class GeminiWriter:
             for m in data.get("models", [])
             if "generateContent" in m.get("supportedGenerationMethods", [])
         ]
-        pro = sorted((n for n in names if "pro" in n and "vision" not in n), reverse=True)
-        return pro[0] if pro else (names[0] if names else None)
+        # 只在同档（pro）模型里替换，不降级到能力未知的模型
+        pro = sorted((n for n in names if "-pro" in n and "vision" not in n), reverse=True)
+        return pro[0] if pro else None
 
     def generate(self, prompt: str) -> str:
         try:
             data = self._call(prompt)
         except HttpError as e:
-            if e.status == HTTP_BAD_REQUEST and self._grounding:
+            if e.status == HTTP_BAD_REQUEST and self._grounding and _is_tool_error(e.body):
                 log.warning("Gemini 不接受联网检索参数，改为不联网重试：%s", e.body[:120])
                 self._grounding = False
                 data = self._call(prompt)

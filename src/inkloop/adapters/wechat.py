@@ -70,10 +70,36 @@ class WeChatClient:
         return self._token
 
     def draft_count(self) -> int:
-        resp = request_json(
-            f"{API}/draft/count?access_token={self.token()}", {}, opener=self._opener, timeout=30
+        resp = _check(
+            request_json(
+                f"{API}/draft/count?access_token={self.token()}",
+                method="GET",
+                opener=self._opener,
+                timeout=30,
+            ),
+            "draft/count",
         )
-        return int(_check(resp, "draft/count").get("total_count", 0))
+        total = resp.get("total_count")
+        if not isinstance(total, int):
+            raise WeChatError(-1, "响应缺少 total_count", "draft/count")
+        return total
+
+    def find_draft(self, title: str) -> str | None:
+        """在最近 20 篇草稿里按标题查找（提交结果未知时对账用）。"""
+        resp = _check(
+            request_json(
+                f"{API}/draft/batchget?access_token={self.token()}",
+                {"offset": 0, "count": 20, "no_content": 1},
+                opener=self._opener,
+                timeout=30,
+            ),
+            "draft/batchget",
+        )
+        for item in resp.get("item") or []:
+            news = (item.get("content") or {}).get("news_item") or []
+            if any(n.get("title") == title for n in news):
+                return str(item["media_id"])
+        return None
 
     def upload_image(self, path: Path) -> str:
         """上传永久图片素材，返回 media_id（草稿封面 thumb_media_id 必须是永久素材）。"""
@@ -85,6 +111,7 @@ class WeChatClient:
             content_type="image/jpeg",
             opener=self._opener,
             timeout=60,
+            retries=0,  # 非幂等：服务端可能已保存，自动重传会留下孤儿素材
         )
         return str(_check(resp, "material/add_material")["media_id"])
 

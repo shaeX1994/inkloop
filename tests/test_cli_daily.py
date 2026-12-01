@@ -1,15 +1,18 @@
 """inkloop daily / wechat-check 命令：用临时密钥文件与工作区，外部调用全部替换。"""
 
 import json
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import ImageFont
 
 from inkloop import cli
-from inkloop.adapters import llm
+from inkloop.adapters import http, llm, wechat
 from inkloop.adapters.http import HttpError
-from inkloop.core.cover import make_cover
+from inkloop.core import cover as cover_mod
+from inkloop.core.cover import CoverError, is_valid_jpeg, make_cover
 from inkloop.core.daily import DailyResult
 from inkloop.ports import LLMError
 from inkloop.redaction import clear_registered_secrets
@@ -163,6 +166,98 @@ def test_openai_judge_rejects_non_json(monkeypatch: pytest.MonkeyPatch) -> None:
         llm.OpenAIJudge(llm.SecretStr("k"), "m").judge("s", "u")
 
 
-def test_cover_shrinks_long_phrase(tmp_path: Path) -> None:
-    out = make_cover("一个非常非常非常非常非常长的封面短语", "芒市", tmp_path / "c.jpg")
-    assert out.stat().st_size > 0
+def test_cover_shrinks_long_phrase(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cover_mod, "_font", lambda _p, size: ImageFont.load_default(size=size))
+    out = make_cover(
+        "一个非常非常非常非常非常长的封面短语", "芒市", tmp_path / "c.jpg", Path("fake.ttc")
+    )
+    assert is_valid_jpeg(out)
+
+
+def test_cover_without_font_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cover_mod, "find_songti", lambda: None)
+    with pytest.raises(CoverError):
+        make_cover("芒市", "芒市", tmp_path / "c.jpg")
+
+
+# ---------------------------------------------------------------- 传输安全
+
+
+@pytest.mark.parametrize("url", ["http://relay.example.com", "ftp://x", "https://"])
+def test_custom_base_url_must_be_https(url: str) -> None:
+    with pytest.raises(ValueError, match="https"):
+        llm.GeminiWriter(llm.SecretStr("k"), "m", llm.SecretStr(url))
+
+
+def test_https_base_url_accepted() -> None:
+    j = llm.OpenAIJudge(llm.SecretStr("k"), "m", llm.SecretStr("https://relay.example.com/v1/"))
+    assert j._base == "https://relay.example.com/v1"
+
+
+def test_opener_refuses_redirects() -> None:
+    opener = http.build_opener()
+    assert any(isinstance(h, http.NoRedirect) for h in opener.handlers)
+    req = urllib.request.Request("https://a.example.com/x")
+    assert (
+        http.NoRedirect().redirect_request(req, None, 302, "Found", {}, "https://b.example.com/")
+        is None
+    )
+
+
+def test_gemini_other_400_is_not_downgraded(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake(*_: Any, **__: Any) -> dict[str, Any]:
+        raise HttpError("bad", 400, "invalid generationConfig")
+
+    monkeypatch.setattr(llm, "request_json", fake)
+    with pytest.raises(HttpError):
+        llm.GeminiWriter(llm.SecretStr("k"), "m").generate("p")
+
+
+def test_gemini_no_pro_fallback_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake(url: str, *_: Any, **__: Any) -> dict[str, Any]:
+        if url.endswith("pageSize=200"):
+            gen = {"supportedGenerationMethods": ["generateContent"]}
+            return {"models": [{"name": "models/gemini-flash-lite", **gen}]}
+        raise HttpError("nf", 404)
+
+    monkeypatch.setattr(llm, "request_json", fake)
+    with pytest.raises(LLMError):
+        llm.GeminiWriter(llm.SecretStr("k"), "old").generate("p")
+
+
+# ---------------------------------------------------------------- 微信接口
+
+
+def _client(monkeypatch: pytest.MonkeyPatch, responses: dict[str, Any]) -> Any:
+    calls: list[tuple[str, str]] = []
+
+    def fake(url: str, payload: Any = None, *, method: str = "POST", **_: Any) -> Any:
+        key = url.split("/cgi-bin/")[1].split("?", maxsplit=1)[0]
+        calls.append((method, key))
+        return responses[key]
+
+    monkeypatch.setattr(wechat, "request_json", fake)
+    c = wechat.WeChatClient("wx", llm.SecretStr("s"))
+    c._token = "t"
+    return c, calls
+
+
+def test_draft_count_uses_get_and_requires_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    c, calls = _client(monkeypatch, {"draft/count": {"total_count": 2}})
+    assert c.draft_count() == 2
+    assert calls == [("GET", "draft/count")]
+    c, _ = _client(monkeypatch, {"draft/count": {}})
+    with pytest.raises(wechat.WeChatError):
+        c.draft_count()
+
+
+def test_find_draft_matches_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    items = {
+        "item": [
+            {"media_id": "m1", "content": {"news_item": [{"title": "别的"}]}},
+            {"media_id": "m2", "content": {"news_item": [{"title": "芒市"}]}},
+        ]
+    }
+    c, _ = _client(monkeypatch, {"draft/batchget": items})
+    assert c.find_draft("芒市") == "m2"
+    assert c.find_draft("没有") is None

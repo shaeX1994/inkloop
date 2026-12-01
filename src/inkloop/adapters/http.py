@@ -9,6 +9,7 @@ import json
 import logging
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any
@@ -30,11 +31,29 @@ class HttpError(RuntimeError):
         self.body = redact(body[:BODY_SNIPPET])
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """拒绝自动跳转：请求头里带着密钥，跟随跳转会把密钥转发给另一个源。
+
+    这里调用的都是固定接口，正常情况下不会跳转；遇到跳转按 HTTP 错误处理。
+    """
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+def require_https(url: str) -> str:
+    """自定义接入地址必须是 https，否则密钥会以明文发出。"""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        raise ValueError("接入地址必须是 https://主机名 形式")
+    return url.rstrip("/")
+
+
 def build_opener(proxy: str | None = None) -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = [NoRedirect()]
     if proxy:
-        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-        return urllib.request.build_opener(handler)
-    return urllib.request.build_opener()
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
 
 
 def _send(

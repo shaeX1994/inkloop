@@ -36,16 +36,28 @@ def find_songti() -> Path | None:
     return None
 
 
-def _font(path: Path | None, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    if path is None:
-        return ImageFont.load_default(size=size)
+class CoverError(RuntimeError):
+    pass
+
+
+def _font(path: Path, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(str(path), size=size)
 
 
+def is_valid_jpeg(path: Path) -> bool:
+    try:
+        with Image.open(path) as im:
+            im.verify()
+            return im.format == "JPEG"
+    except (OSError, SyntaxError):
+        return False
+
+
 def make_cover(phrase: str, place: str, out: Path, font_path: Path | None = None) -> Path:
+    """生成封面。找不到中文字体就报错：默认字体没有汉字字形，画出来是方框。"""
     font_path = font_path or find_songti()
     if font_path is None:
-        log.warning("没有找到宋体字体，封面使用默认字体（%s）", sys.platform)
+        raise CoverError(f"没有找到宋体字体（{sys.platform}），请安装宋体或思源宋体")
     img = Image.new("RGB", SIZE, BG)
     draw = ImageDraw.Draw(img)
 
@@ -67,6 +79,11 @@ def make_cover(phrase: str, place: str, out: Path, font_path: Path | None = None
         sw = draw.textlength(place, font=small)
         draw.text(((SIZE[0] - sw) / 2, line_y + 18), place, font=small, fill=ACCENT)
 
+    # 先写临时文件再原子替换：中途被杀不会留下截断的 cover.jpg 被当成已完成
     out.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out, "JPEG", quality=92)
+    tmp = out.with_name(out.name + ".tmp")
+    img.save(tmp, "JPEG", quality=92)
+    if not is_valid_jpeg(tmp):
+        raise CoverError("封面写入后校验失败")
+    tmp.replace(out)
     return out
