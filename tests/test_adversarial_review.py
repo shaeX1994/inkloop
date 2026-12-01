@@ -153,7 +153,12 @@ def test_run_review_end_to_end_with_fake_model() -> None:
         )
 
     result = ar.run_review(
-        "意图", "原则", _file_diff("src/a.py", 5), fake_chat, _ok_scan, _no_personal
+        "意图",
+        "原则",
+        _file_diff("src/a.py", 5),
+        fake_chat,
+        scan=_ok_scan,
+        personal_check=_no_personal,
     )
     assert result.verdict == "REJECT"
     assert len(calls) == 2  # 1 个审查员 + 1 次主审
@@ -163,7 +168,9 @@ def test_run_review_end_to_end_with_fake_model() -> None:
 
 
 def test_malformed_reviewer_output_is_error_not_pass() -> None:
-    result = ar.run_review("i", "p", _file_diff("a.py", 3), lambda _: "{}", _ok_scan, _no_personal)
+    result = ar.run_review(
+        "i", "p", _file_diff("a.py", 3), lambda _: "{}", scan=_ok_scan, personal_check=_no_personal
+    )
     assert result.verdict == "ERROR"
 
 
@@ -172,7 +179,9 @@ def test_reviewer_failure_is_error() -> None:
         raise RuntimeError("down")
 
     assert (
-        ar.run_review("i", "p", _file_diff("a.py", 3), broken, _ok_scan, _no_personal).verdict
+        ar.run_review(
+            "i", "p", _file_diff("a.py", 3), broken, scan=_ok_scan, personal_check=_no_personal
+        ).verdict
         == "ERROR"
     )
 
@@ -181,7 +190,9 @@ def test_empty_diff_passes_without_calls() -> None:
     def never(_: list[dict[str, str]]) -> str:
         raise AssertionError("不应调用模型")
 
-    result = ar.run_review("i", "p", _file_diff("docs/logo.png", 3), never, _ok_scan, _no_personal)
+    result = ar.run_review(
+        "i", "p", _file_diff("docs/logo.png", 3), never, scan=_ok_scan, personal_check=_no_personal
+    )
     assert result.verdict == "PASS"
 
 
@@ -191,7 +202,9 @@ def _never_chat(_: list[dict[str, str]]) -> str:
 
 def test_oversized_diff_is_error_without_sending(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ar, "MAX_DIFF_CHARS", 200)
-    result = ar.run_review("i", "p", _file_diff("a.py", 100), _never_chat, _ok_scan, _no_personal)
+    result = ar.run_review(
+        "i", "p", _file_diff("a.py", 100), _never_chat, scan=_ok_scan, personal_check=_no_personal
+    )
     assert result.verdict == "ERROR"
     assert "拆分" in result.errors[0]
 
@@ -204,7 +217,9 @@ def test_secret_in_material_blocks_sending() -> None:
         return ["第 3 行：generic-api-key"]
 
     diff = _file_diff("a.py", 3) + "-OLD_KEY=deleted-line-secret\n"
-    result = ar.run_review("PR 描述", "p", diff, _never_chat, scan, _no_personal)
+    result = ar.run_review(
+        "PR 描述", "p", diff, _never_chat, scan=scan, personal_check=_no_personal
+    )
     assert result.verdict == "ERROR"
     assert "未向外部模型发送" in result.errors[0]
     assert "PR 描述" in seen[0] and "deleted-line-secret" in seen[0]  # 扫的是实际要发出的全部材料
@@ -217,8 +232,8 @@ def test_personal_data_path_blocks_sending() -> None:
         "p",
         _file_diff("workspace/topics.csv", 2),
         _never_chat,
-        _ok_scan,
-        ar._personal_data_paths,
+        scan=_ok_scan,
+        personal_check=ar._personal_data_paths,
     )
     assert result.verdict == "ERROR"
     assert any("workspace/topics.csv" in e for e in result.errors)
@@ -228,7 +243,9 @@ def test_scanner_failure_is_error() -> None:
     def broken_scan(_: str) -> list[str]:
         raise RuntimeError("未找到 gitleaks")
 
-    result = ar.run_review("i", "p", _file_diff("a.py", 3), _never_chat, broken_scan, _no_personal)
+    result = ar.run_review(
+        "i", "p", _file_diff("a.py", 3), _never_chat, scan=broken_scan, personal_check=_no_personal
+    )
     assert result.verdict == "ERROR"
 
 
@@ -370,7 +387,7 @@ def test_unparseable_path_blocks_sending() -> None:
         'diff --git "a/odd\\tpath" "b/odd\\tpath"\n'
         '--- "a/odd\\tpath"\n+++ "b/odd\\tpath"\n@@ -0,0 +1 @@\n+x\n'
     )
-    result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, _no_personal)
+    result = ar.run_review("i", "p", diff, _never_chat, scan=_ok_scan, personal_check=_no_personal)
     assert result.verdict == "ERROR"
     assert any("无法解析" in e for e in result.errors)
 
@@ -501,7 +518,9 @@ def test_rename_out_of_workspace_is_blocked(tmp_path: Path) -> None:
     head = git("rev-parse", "HEAD")
 
     diff = ar._git_diff(str(tmp_path), base, head)
-    result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, ar._personal_data_paths)
+    result = ar.run_review(
+        "i", "p", diff, _never_chat, scan=_ok_scan, personal_check=ar._personal_data_paths
+    )
     assert result.verdict == "ERROR"
     assert any("workspace/notes.md" in e for e in result.errors)
 
@@ -537,7 +556,9 @@ def test_path_with_space_cannot_bypass_personal_check() -> None:
         "diff --git a/workspace/x b/y.md b/workspace/x b/y.md\n"
         "new file mode 100644\n--- /dev/null\n+++ b/workspace/x b/y.md\n@@ -0,0 +1 @@\n+私人\n"
     )
-    result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, ar._personal_data_paths)
+    result = ar.run_review(
+        "i", "p", diff, _never_chat, scan=_ok_scan, personal_check=ar._personal_data_paths
+    )
     assert result.verdict == "ERROR"
     assert any("workspace/x b/y.md" in e for e in result.errors)
 

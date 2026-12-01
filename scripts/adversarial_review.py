@@ -42,6 +42,12 @@ Verdict = Literal["PASS", "CONTESTED", "REJECT", "ERROR"]
 
 COMMENT_MARKER = "<!-- inkloop:adversarial-review -->"
 DEFAULT_MODEL = "gpt-6.2-astra"
+# 按改动规模决定派几个审查员
+SMALL_DIFF_LINES, SMALL_DIFF_FILES = 50, 2
+MEDIUM_DIFF_LINES, MEDIUM_DIFF_FILES = 200, 5
+RETRYABLE_STATUS = frozenset({408, 409, 429})
+HTTP_SERVER_ERROR = 500
+PAGE_SIZE = 100
 MAX_DIFF_CHARS = 150_000
 IGNORED_PATHS = re.compile(r"(^|/)(.*\.png|.*\.jpg|.*\.ico)$")
 # 锁文件太长，不整篇送审，但依赖变更必须被看到：只保留包名、版本、来源的增删行
@@ -157,11 +163,8 @@ def chunk_paths(chunk: str) -> list[str]:
 
 def split_diff(diff: str) -> list[tuple[str, str]]:
     """把 unified diff 拆成 (主路径, 片段)。主路径取改动后的路径，删除时取原路径。"""
-    parts: list[tuple[str, str]] = []
-    for chunk in re.split(r"(?m)^(?=diff --git )", diff):
-        if chunk.strip():
-            parts.append((chunk_paths(chunk)[-1], chunk))
-    return parts
+    chunks = re.split(r"(?m)^(?=diff --git )", diff)
+    return [(chunk_paths(chunk)[-1], chunk) for chunk in chunks if chunk.strip()]
 
 
 def _summarize_lock_chunk(chunk: str) -> str:
@@ -195,9 +198,9 @@ def diff_stats(diff: str) -> tuple[int, int]:
 
 
 def select_lenses(lines: int, files: int) -> list[Lens]:
-    if lines < 50 and files <= 2:
+    if lines < SMALL_DIFF_LINES and files <= SMALL_DIFF_FILES:
         return [LENSES["skeptic"]]
-    if lines < 200 and files <= 5:
+    if lines < MEDIUM_DIFF_LINES and files <= MEDIUM_DIFF_FILES:
         return [LENSES["skeptic"], LENSES["architect"]]
     return list(LENSES.values())
 
@@ -507,7 +510,7 @@ def _redact(text: str, secrets: Sequence[Secret]) -> str:
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """带凭据的请求一律不跟随重定向，避免 Authorization 被转发到别的源。"""
 
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
 
@@ -541,13 +544,9 @@ def make_openai_chat(api_key: Secret, model: str, base_url: str | None = None) -
             try:
                 with opener.open(req, timeout=180) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
-                content = body["choices"][0]["message"]["content"]
-                if not isinstance(content, str):
-                    raise ReviewProtocolError("响应中没有文本内容")
-                return content
             except urllib.error.HTTPError as e:
                 last_error = f"HTTP {e.code}"
-                if e.code not in (408, 409, 429) and e.code < 500:
+                if e.code not in RETRYABLE_STATUS and e.code < HTTP_SERVER_ERROR:
                     break  # 含 3xx（拒绝重定向）与 4xx：不重试
             except (
                 urllib.error.URLError,
@@ -557,6 +556,11 @@ def make_openai_chat(api_key: Secret, model: str, base_url: str | None = None) -
                 json.JSONDecodeError,  # 响应体被截断
             ) as e:
                 last_error = type(e).__name__
+            else:
+                content = body["choices"][0]["message"]["content"]
+                if not isinstance(content, str):
+                    raise ReviewProtocolError("响应中没有文本内容")
+                return content
             time.sleep(2**attempt * 5)
         raise RuntimeError(_redact(f"OpenAI 调用失败：{last_error}", [api_key]))
 
@@ -600,7 +604,7 @@ def upsert_pr_comment(repo: str, pr: str, token: Secret, body: str) -> None:
             ):
                 call(str(c["url"]), "PATCH", {"body": body})
                 return
-        if len(batch) < 100:
+        if len(batch) < PAGE_SIZE:
             break
         page += 1
     call(api, "POST", {"body": body})
@@ -614,6 +618,7 @@ def run_review(
     principles: str,
     diff: str,
     chat: ChatFn,
+    *,
     scan: ScanFn,
     personal_check: Callable[[list[str]], list[str]] = _personal_data_paths,
 ) -> ReviewResult:
@@ -657,7 +662,7 @@ def run_review(
         for key, fut in futures.items():
             try:
                 result.findings.extend(fut.result())
-            except Exception as e:  # 单个审查员失败 → 整体 ERROR
+            except Exception as e:
                 result.errors.append(f"{LENSES[key].name} 审查失败：{type(e).__name__}: {e}")
 
     if result.findings and not result.errors:
@@ -717,7 +722,7 @@ def main() -> int:
             diff = _git_diff(env.get("REPO_DIR", str(trusted_root)), env["BASE_SHA"], head_sha)
             chat = make_openai_chat(api_key, model, env.get("OPENAI_BASE_URL") or None)
             result = run_review(
-                intent, principles, diff, chat, gitleaks_scan(env.get("GITLEAKS_CONFIG"))
+                intent, principles, diff, chat, scan=gitleaks_scan(env.get("GITLEAKS_CONFIG"))
             )
         except Exception as e:
             result = ReviewResult("ERROR", "", errors=[f"{type(e).__name__}: {e}"])
@@ -725,7 +730,7 @@ def main() -> int:
     body = _redact(render_comment(result, model, head_sha), [api_key, token])
     summary_file = env.get("GITHUB_STEP_SUMMARY")
     if summary_file:
-        with open(summary_file, "a", encoding="utf-8") as f:
+        with Path(summary_file).open("a", encoding="utf-8") as f:
             f.write(body + "\n")
     else:
         print(body)
@@ -742,7 +747,7 @@ def main() -> int:
                 print(f"写 PR 评论失败（第 {attempt + 1} 次）：{type(e).__name__}", file=sys.stderr)
                 time.sleep(5 * (attempt + 1))
         if not published and summary_file:
-            with open(summary_file, "a", encoding="utf-8") as f:
+            with Path(summary_file).open("a", encoding="utf-8") as f:
                 f.write("\n> PR 评论发布失败：PR 上的审查评论可能不是本次提交的结果。\n")
     print(f"verdict={result.verdict} published={published}")
     return 0 if result.verdict in ("PASS", "CONTESTED") and published else 1
