@@ -114,14 +114,50 @@ class ReviewResult:
 # ---------------------------------------------------------------- diff
 
 
+def _side_path(value: str, prefix: str) -> str | None:
+    """解析 '--- a/x' / '+++ b/x' 的路径部分。/dev/null 返回 None；无法确定返回 '?'。"""
+    value = value.rstrip("\t")  # 路径含空格时 git 会在行尾加制表符
+    if value == "/dev/null":
+        return None
+    if value.startswith(prefix) and not value.startswith('"'):
+        return value[len(prefix) :]
+    return "?"  # 被引号包裹（含特殊字符）或格式异常：保守处理
+
+
+def chunk_paths(chunk: str) -> list[str]:
+    """一个文件片段涉及的全部路径（改名前后都算）。无法可靠解析时返回 ['?']。
+
+    不从 'diff --git a/X b/Y' 头里切分路径：路径本身可能含有 ' b/'，会被切错。
+    优先用 '---' / '+++' 行；没有这两行（二进制、纯改权限）时，只接受两侧相同的对称文件头。
+    """
+    paths: list[str] = []
+    for line in chunk.splitlines()[:12]:
+        if line.startswith("--- "):
+            old = _side_path(line[4:], "a/")
+            if old:
+                paths.append(old)
+        elif line.startswith("+++ "):
+            new = _side_path(line[4:], "b/")
+            if new:
+                paths.append(new)
+        elif line.startswith(("rename from ", "copy from ")):
+            paths.append(line.split(" ", 2)[2])
+    if paths:
+        return list(dict.fromkeys(paths))
+    header = chunk.splitlines()[0] if chunk else ""
+    rest = header.removeprefix("diff --git a/")
+    half = (len(rest) - len(" b/")) // 2
+    if rest != header and half > 0 and rest == f"{rest[:half]} b/{rest[:half]}":
+        return [rest[:half]]
+    return ["?"]
+
+
 def split_diff(diff: str) -> list[tuple[str, str]]:
-    """把 unified diff 拆成 (路径, 片段)。"""
+    """把 unified diff 拆成 (主路径, 片段)。主路径取改动后的路径，删除时取原路径。"""
     parts: list[tuple[str, str]] = []
     for chunk in re.split(r"(?m)^(?=diff --git )", diff):
-        if not chunk.strip():
-            continue
-        m = re.match(r"diff --git a/(\S+) b/(\S+)", chunk)
-        parts.append((m.group(2) if m else "?", chunk))
+        if chunk.strip():
+            parts.append((chunk_paths(chunk)[-1], chunk))
     return parts
 
 
@@ -549,7 +585,7 @@ def run_review(
 
     # 发送前检查：实际要发出去的材料（含 PR 描述、diff 删除行）不能带凭据或个人数据
     try:
-        paths = [p for p, _ in split_diff(diff)]
+        paths = [p for _, chunk in split_diff(diff) for p in chunk_paths(chunk)]
         blocked = ["存在无法解析的文件路径，无法确认是否涉及个人数据"] if "?" in paths else []
         blocked += [f"个人数据路径：{p}" for p in personal_check([p for p in paths if p != "?"])]
         blocked += [f"疑似凭据，{h}" for h in scan(f"{intent}\n{diff}")]

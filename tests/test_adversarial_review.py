@@ -349,7 +349,7 @@ def test_lockfile_changes_are_summarized_not_dropped() -> None:
 
 
 def test_unparseable_path_blocks_sending() -> None:
-    diff = 'diff --git "a/odd path" "b/odd path"\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+x\n'
+    diff = 'diff --git "a/odd\\tpath" "b/odd\\tpath"\n--- "a/odd\\tpath"\n+++ "b/odd\\tpath"\n@@ -0,0 +1 @@\n+x\n'
     result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, _no_personal)
     assert result.verdict == "ERROR"
     assert any("无法解析" in e for e in result.errors)
@@ -481,3 +481,39 @@ def test_rename_out_of_workspace_is_blocked(tmp_path: Path) -> None:
     result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, ar._personal_data_paths)
     assert result.verdict == "ERROR"
     assert any("workspace/notes.md" in e for e in result.errors)
+
+
+@pytest.mark.parametrize(
+    ("header_and_lines", "expected"),
+    [
+        # 路径里含 " b/"：从文件头切分会得到 y.md，必须从 ---/+++ 行取完整路径
+        (
+            "diff --git a/workspace/x b/y.md b/workspace/x b/y.md\n"
+            "--- a/workspace/x b/y.md\n+++ b/workspace/x b/y.md\n",
+            ["workspace/x b/y.md"],
+        ),
+        ("diff --git a/a b.md b/a b.md\n--- a/a b.md\t\n+++ b/a b.md\t\n", ["a b.md"]),
+        (
+            "diff --git a/x.md b/x.md\ndeleted file mode 100644\n--- a/x.md\n+++ /dev/null\n",
+            ["x.md"],
+        ),
+        (
+            "diff --git a/bin.png b/bin.png\nBinary files a/bin.png and b/bin.png differ\n",
+            ["bin.png"],
+        ),
+        ('diff --git "a/\\346.md" "b/\\346.md"\n--- "a/\\346.md"\n+++ "b/\\346.md"\n', ["?"]),
+        ("diff --git a/x b/y b/z\nold mode 100644\nnew mode 100755\n", ["?"]),  # 不对称且无 ---/+++
+    ],
+)
+def test_chunk_paths(header_and_lines: str, expected: list[str]) -> None:
+    assert ar.chunk_paths(header_and_lines) == expected
+
+
+def test_path_with_space_cannot_bypass_personal_check() -> None:
+    diff = (
+        "diff --git a/workspace/x b/y.md b/workspace/x b/y.md\n"
+        "new file mode 100644\n--- /dev/null\n+++ b/workspace/x b/y.md\n@@ -0,0 +1 @@\n+私人\n"
+    )
+    result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, ar._personal_data_paths)
+    assert result.verdict == "ERROR"
+    assert any("workspace/x b/y.md" in e for e in result.errors)
