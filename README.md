@@ -45,6 +45,18 @@ uv run inkloop doctor
 - 程序拒绝加载位于 git 仓库内的密钥文件。
 - 提交前 gitleaks 扫描，CI 再扫一次。
 
-## 开发
+## 开发：审查与自动合并
 
-PR 合入 `main` 前必须通过：ruff（检查 + 格式）、mypy（strict）、pytest（Linux + Windows）、gitleaks、个人数据守卫。
+每个 PR 都要过三道关，全部通过后**自动合并**（squash）：
+
+| 层 | 工具 | 拦什么 |
+|---|---|---|
+| 1. 确定性检查 | ruff、mypy strict、pytest（Linux + Windows） | 代码规范、类型错误、功能回归 |
+| 2. 安全扫描 | gitleaks、个人数据守卫、GitHub CodeQL（security-extended） | 密钥泄露、个人数据入库、注入等安全漏洞 |
+| 3. AI 代码审查 | CodeRabbit（`.coderabbit.yaml`） | 逻辑缺陷、可靠性、设计问题；有 major 及以上问题时 request changes，阻止合并 |
+
+规则：
+- CodeRabbit 审查通过后自动 approve，这是合并必需的那 1 个 approval；有新提交时旧 approval 失效，重新审查。
+- 合并风险高于 moderate 的 PR，以及触碰密钥/CI 配置且风险高于 low 的 PR，CodeRabbit 不自动批准，转为人工审批。
+- 作者不能用 `@coderabbitai approve` 绕过审查（`allow_author_approval: false`）。
+- 仓库 star 数少于 10 时 CodeRabbit 需要手动触发，开 PR 后评论 `@coderabbitai review`。
