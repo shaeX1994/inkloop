@@ -45,6 +45,7 @@ select = [
     "S",                         # 安全（bandit）
     "SIM", "C4", "RET", "PERF",  # 简化与性能
     "PL",                        # pylint 子集
+    "PLW1514",                   # 文本读写必须显式指定 encoding（预览规则，见 brain/review-learnings/windows-portability.md）
     "PT",                        # pytest 规范
     "ARG", "ERA",                # 未用参数、注释掉的代码
     "PTH",                       # 用 pathlib（Windows 兼容）
@@ -53,6 +54,8 @@ select = [
     "G", "LOG",                  # logging 用法
     "RUF",
 ]
+preview = true
+explicit-preview-rules = true  # 只启用上面点名的预览规则
 ignore = [
     "RUF001", "RUF002", "RUF003",  # 允许中文全角标点
     "TRY003",                      # 异常消息用中文长句是项目惯例
