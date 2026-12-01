@@ -3,7 +3,7 @@
 > 跨会话的交接文件：每次会话结束前按 `session-handoff` skill 更新，新会话先读这里。
 > 只写事实与决策，不贴对话原文。详细理由见 `docs/decisions.md`，踩过的坑见 `brain/`。
 
-**最后更新**：2026-12-02 00:20 · 会话 session_01JhVGu9U5EecJgthzNjFHdQ
+**最后更新**：2026-12-02 01:30 · 会话 session_01JhVGu9U5EecJgthzNjFHdQ
 
 ## 1. 目标
 
@@ -19,22 +19,20 @@
 |---|---|---|
 | 仓库骨架、配置与密钥安全层、个人数据守卫、CI | PR #1 → `af5af41` | 已合并 |
 | `AGENTS.md` / `CLAUDE.md`、决策记录 D1–D12、经验库 `brain/`、`review-reflect` / `review-meditate`、`scripts/review_digest.py` | PR #3 → `92c40c8` | 已合并（首个全自动合并） |
-| OpenAI 跨模型对抗审查；`docs/principles.md` | PR #2，分支 `feat/adversarial-review` | 待合并：已处理 6 轮审查，讨论清零，等 CodeRabbit 重新批准 |
-| 质量硬约束层与测试层；`docs/quality.md`；决策 D13 | PR #4，分支 `ci/quality-gates` | 待合并：CodeRabbit 曾批准，处理了新一轮 2 条后等重新批准；verify 10/10 |
-| `progress.md` 与 `session-handoff` skill；AGENTS.md「会话交接」 | PR #5，分支 `docs/progress` | 待合并：处理第 3 轮审查中 |
-| reflect PR #3：经验 `lossless-text-processing`、`tests/test_docs_integrity.py` | PR #6（草稿） | 依赖 PR #2 |
+| OpenAI 跨模型对抗审查；`docs/principles.md` | PR #2 → `1fe895c` | 已合并（所有者人工合并：CodeRabbit 对 `.github/**` 不自动批准） |
+| 质量硬约束层与测试层；`docs/quality.md`；决策 D13 | PR #4 → `b1a1faf` | 已合并（自动） |
+| `progress.md` 与 `session-handoff` skill；AGENTS.md「会话交接」 | PR #5，分支 `docs/progress` | 待合并：第 4 轮意见已处理，等 CodeRabbit 重新批准，已开自动合并 |
+| reflect PR #3 与 PR #2：经验新增/补充、`tests/test_docs_integrity.py`、`tests/test_workflows.py`（特权工作流约束） | PR #6，分支 `docs/reflect-pr3` | 待合并：已转正式 PR，已开自动合并 |
 
 产品侧的个人资料（风格指南、选题、去过的城市等）不入库：存于用户本地 `workspace/` 与 claude.ai 项目文档。
 
 ## 3. 当前状态
 
-- main 全绿。各 PR 分支本地检查全绿；所有审查讨论均已回复并解决。
-- 每次推送修复都会触发新一轮审查，近几轮的新发现集中在"门槛自身能否被绕过"，数量在收敛（14 → 2 条）。
-- 合并顺序：#2 → #6 → #4 → #5。每合并一个，用 `git merge origin/main` 更新其余分支。
-- **PR #2 合并进 #4 时要处理的已知事项**：#4 的规则会拦下 `adversarial_review.py` 中 5 处有意的兜底捕获（失败关闭）和
-  测试里 5 处组合断言。前者加 `# noqa: BLE001 - 理由`，后者拆开断言。现在无法预先处理：当前规则会把这些豁免判为多余并删掉。
+- main（`1fe895c`）全绿，已包含对抗审查与质量门禁。#5、#6 本地 verify 全绿，所有审查讨论已回复并解决，均已开自动合并。
+- 合并 #2 时已处理 #4 带来的新规则：5 处兜底捕获加了 `# noqa: BLE001 - 理由`，组合断言已拆开。
+- #6、#5 互不依赖，谁先合并都行；另一个落后时用 `git merge origin/main` 更新。
 - 未完成：
-  - PR #2 合并后，用户需在本地执行分支保护命令，把 `adversarial-review` 设为必需检查。
+  - **用户待办**：在本地执行 `branch-protection-stage2.json` 的分支保护命令，把 `adversarial-review` 设为必需检查（已提醒）。
   - PR B：Claude Code hook（SessionStart 注入 `progress.md`；Stop 时跑 `verify.py --fast`，失败打回最多 3 轮，并检查是否更新了交接）；PR 模板。
   - 路线图第 0 步尚未开始。
 
@@ -49,7 +47,8 @@
 - CodeRabbit 有时只留评论不批准且不说明原因：评论 `@coderabbitai full review` 触发完整审查，它会重新评估批准（不是绕过审查）。
 - `ruff --fix` 会删掉当前规则集里"多余"的 noqa（RUF100）：为尚未启用的规则预加豁免是无效的。
 - 不要把临时脚本命名成标准库模块名（如 `ast.py`），会遮住标准库。
-- CodeRabbit 在分支提交过于频繁时会自动暂停审查（Reviews paused）：评论 `@coderabbitai resume` 恢复。修复尽量攒成一次推送。
+- CodeRabbit 在分支提交过于频繁时会自动暂停审查（Reviews paused，检查显示 skipped/cancelled）：评论 `@coderabbitai resume` 再 `@coderabbitai review`。修复尽量攒成一次推送。
+- CodeRabbit 对 `.github/**` 等高风险路径只留架构意见、不自动批准：通知所有者人工合并。
 - 持有密钥的 CI 步骤绝不能执行 PR 自带的代码（PR #2 首次对抗审查发现的 high）。
 - 对抗审查不监听 `edited`：审查机器人改写 PR 描述会反复触发、浪费费用。
 - 解析 git 输出用 `-z` 与 `core.quotePath=false`；中文路径曾两次绕过检查。
@@ -57,9 +56,8 @@
 
 ## 5. 下一步（按优先级）
 
-1. 处理 PR #2 的新一轮审查；合并后提醒用户把 `adversarial-review` 加入必需检查，再对 PR #2 跑 `review-reflect`（重点：持密钥步骤不执行 PR 代码、失败关闭、路径解析）。
-2. PR #2 合并后：把 PR #6 合上 main、转为正式 PR；再依次推进 #4、#5。
-3. 提 PR B（生成-验证循环 + `docs/quality.md`）。
-4. 合并约 5 个 PR 后跑 `review-meditate`，判断"精确匹配与失败安全方向"是否写进原则。
-5. 路线图第 0 步：`inkloop wechat-check`，由用户在本机运行。
-6. 路线图第 2 步：数据层与选题状态机（hypothesis 状态机测试）。
+1. 跟进 #5、#6 的审查直到自动合并；合并后用 `git merge origin/main` 更新另一个。
+2. 提 PR B（生成-验证循环：Claude Code hook + PR 模板）。
+3. 合并约 5 个 PR 后跑 `review-meditate`（已合并 4 个：#1–#4）："精确匹配与失败安全方向"已出现 3 次，优先评估提升为原则。
+4. 路线图第 0 步：`inkloop wechat-check`，由用户在本机运行。
+5. 路线图第 2 步：数据层与选题状态机（hypothesis 状态机测试）。
