@@ -331,7 +331,12 @@ def parse_decisions(text: str, expected_ids: Sequence[str]) -> dict[str, Decisio
         if not isinstance(accept, bool):
             raise ReviewProtocolError(f"{fid} 的 accept 不是布尔值")
         reason = item.get("reason", "")
-        out[fid] = Decision(fid, accept, reason if isinstance(reason, str) else "")
+        if not isinstance(reason, str):
+            raise ReviewProtocolError(f"{fid} 的 reason 不是字符串")
+        if not accept and not reason.strip():
+            # 驳回会解除阻断，必须给出依据
+            raise ReviewProtocolError(f"{fid} 被驳回但没有给出理由")
+        out[fid] = Decision(fid, accept, reason.strip())
     missing = expected - out.keys()
     if missing:
         raise ReviewProtocolError(f"主审漏判了 {len(missing)} 条发现")
@@ -465,10 +470,37 @@ def _personal_data_paths(paths: list[str]) -> list[str]:
 ChatFn = Callable[[list[dict[str, str]]], str]
 
 
-def _redact(text: str, secrets: Sequence[str]) -> str:
+class Secret:
+    """只依赖标准库的密钥包装（等价于 pydantic 的 SecretStr）。
+
+    特权 job 只运行标准库脚本，不在其中安装第三方依赖，所以不直接用 SecretStr。
+    打印、repr、格式化时都显示为打码，只在组装请求凭据时用 reveal() 取值。
+    """
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __bool__(self) -> bool:
+        return bool(self._value)
+
+    def __repr__(self) -> str:
+        return "Secret('**********')"
+
+    __str__ = __repr__
+
+    def __format__(self, spec: str) -> str:
+        return "**********"
+
+
+def _redact(text: str, secrets: Sequence[Secret]) -> str:
     for s in secrets:
         if s:
-            text = text.replace(s, "***")
+            text = text.replace(s.reveal(), "***")
     return text
 
 
@@ -487,7 +519,7 @@ def validate_endpoint(base_url: str | None) -> str:
     return url
 
 
-def make_openai_chat(api_key: str, model: str, base_url: str | None = None) -> ChatFn:
+def make_openai_chat(api_key: Secret, model: str, base_url: str | None = None) -> ChatFn:
     url = validate_endpoint(base_url)
     opener = urllib.request.build_opener(_NoRedirect)
 
@@ -500,7 +532,10 @@ def make_openai_chat(api_key: str, model: str, base_url: str | None = None) -> C
             req = urllib.request.Request(  # noqa: S310 - 已校验为 https
                 url,
                 data=payload,
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                headers={
+                    "Authorization": f"Bearer {api_key.reveal()}",
+                    "Content-Type": "application/json",
+                },
                 method="POST",
             )
             try:
@@ -531,7 +566,7 @@ def make_openai_chat(api_key: str, model: str, base_url: str | None = None) -> C
 BOT_LOGIN = "github-actions[bot]"
 
 
-def upsert_pr_comment(repo: str, pr: str, token: str, body: str) -> None:
+def upsert_pr_comment(repo: str, pr: str, token: Secret, body: str) -> None:
     """找到本工作流此前发的评论（作者为 Actions 机器人且首行是标记）原地更新，否则新建。
 
     带令牌的请求不跟随重定向，避免令牌被转发到别的源。
@@ -539,7 +574,7 @@ def upsert_pr_comment(repo: str, pr: str, token: str, body: str) -> None:
     opener = urllib.request.build_opener(_NoRedirect)
     api = f"https://api.github.com/repos/{repo}/issues/{pr}/comments"
     headers = {
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {token.reveal()}",
         "Accept": "application/vnd.github+json",
         "Content-Type": "application/json",
     }
@@ -661,10 +696,10 @@ def _git_diff(repo_dir: str, base: str, head: str) -> str:
 
 def main() -> int:
     env = os.environ
-    api_key = env.get("OPENAI_API_KEY", "")
+    api_key = Secret(env.get("OPENAI_API_KEY", ""))
     model = env.get("REVIEW_MODEL") or DEFAULT_MODEL
     repo, pr = env.get("GITHUB_REPOSITORY", ""), env.get("PR_NUMBER", "")
-    token = env.get("GITHUB_TOKEN", "")
+    token = Secret(env.get("GITHUB_TOKEN", ""))
     head_sha = env.get("HEAD_SHA", "")
     intent = f"{env.get('PR_TITLE', '')}\n\n{env.get('PR_BODY', '')}".strip() or "（未提供）"
     trusted_root = Path(__file__).resolve().parents[1]

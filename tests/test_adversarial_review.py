@@ -106,6 +106,9 @@ def test_malformed_findings_raise(text: str) -> None:
         [{"id": "S1", "accept": True}, {"id": "S1", "accept": False}],  # 重复
         [{"id": "S1", "accept": True}, {"id": "X9", "accept": True}],  # 未知编号
         [],  # 漏判
+        [{"id": "S1", "accept": False}],  # 驳回没有理由
+        [{"id": "S1", "accept": False, "reason": "   "}],
+        [{"id": "S1", "accept": True, "reason": 1}],  # 理由类型错误
     ],
 )
 def test_malformed_decisions_raise(decisions: list[object]) -> None:
@@ -241,7 +244,7 @@ def test_gitleaks_scan_detects_and_redacts() -> None:
 @pytest.mark.parametrize("url", ["http://api.openai.com/v1", "ftp://x/v1", "https:///v1"])
 def test_endpoint_must_be_https(url: str) -> None:
     with pytest.raises(ValueError, match="https"):
-        ar.make_openai_chat("sk-test", "m", url)
+        ar.make_openai_chat(ar.Secret("sk-test"), "m", url)
 
 
 def test_redirects_are_not_followed() -> None:
@@ -250,7 +253,7 @@ def test_redirects_are_not_followed() -> None:
 
 
 def test_redact() -> None:
-    assert ar._redact("key sk-abc123 here", ["sk-abc123"]) == "key *** here"
+    assert ar._redact("key sk-abc123 here", [ar.Secret("sk-abc123")]) == "key *** here"
 
 
 def test_main_fork_fails_closed(
@@ -333,7 +336,7 @@ def test_upsert_finds_own_comment_on_second_page_and_ignores_quotes(
     page2 = [_comment(100, ar.BOT_LOGIN, ar.COMMENT_MARKER + "\n旧结论")]
     fake = _FakeComments([page1, page2])
     handlers = _patch_opener(monkeypatch, fake)
-    ar.upsert_pr_comment("o/r", "1", "t", "新结论")
+    ar.upsert_pr_comment("o/r", "1", ar.Secret("t"), "新结论")
     writes = [c for c in fake.calls if c[0] != "GET"]
     assert writes == [("PATCH", "https://api.github.com/c/100")]
     assert handlers == [(ar._NoRedirect,)]  # 带令牌的请求不跟随重定向
@@ -342,7 +345,7 @@ def test_upsert_finds_own_comment_on_second_page_and_ignores_quotes(
 def test_upsert_creates_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeComments([[_comment(1, "someone", "hi")]])
     _patch_opener(monkeypatch, fake)
-    ar.upsert_pr_comment("o/r", "1", "t", "新结论")
+    ar.upsert_pr_comment("o/r", "1", ar.Secret("t"), "新结论")
     assert [c[0] for c in fake.calls if c[0] != "GET"] == ["POST"]
 
 
@@ -429,7 +432,7 @@ def test_chat_retry_policy(
 ) -> None:
     opener = _FakeOpener(list(outcomes))
     monkeypatch.setattr(ar.urllib.request, "build_opener", lambda *_: opener)
-    chat = ar.make_openai_chat("sk-secret-in-test-123", "m")
+    chat = ar.make_openai_chat(ar.Secret("sk-secret-in-test-123"), "m")
     if ok:
         assert chat([]) == "{}"
     else:
@@ -444,7 +447,7 @@ def test_chat_missing_content_is_protocol_error(monkeypatch: pytest.MonkeyPatch)
     opener = _FakeOpener([_ok(None)])
     monkeypatch.setattr(ar.urllib.request, "build_opener", lambda *_: opener)
     with pytest.raises(ar.ReviewProtocolError):
-        ar.make_openai_chat("k", "m")([])
+        ar.make_openai_chat(ar.Secret("k"), "m")([])
 
 
 @pytest.mark.usefixtures("_no_sleep")
@@ -550,3 +553,20 @@ def test_body_lines_are_not_parsed_as_file_headers() -> None:
     out = ar.filter_diff(chunk)
     assert "src/evil.py" in out  # 没有被当成图片丢掉
     assert "锁文件已摘要" not in out  # 也没有被当成锁文件摘要
+
+
+def test_rejection_with_reason_is_accepted() -> None:
+    d = ar.parse_decisions(
+        json.dumps({"decisions": [{"id": "S1", "accept": False, "reason": "第 3 行已有校验"}]}),
+        ["S1"],
+    )
+    assert d["S1"].accept is False
+    assert d["S1"].reason == "第 3 行已有校验"
+
+
+def test_secret_never_shows_in_text() -> None:
+    s = ar.Secret("sk-very-secret-value")
+    rendered = [repr(s), str(s), f"{s}", f"{s!r}", "%s" % (s,), str([s]), str({"k": s})]  # noqa: UP031 - 验证 % 格式化
+    assert all("sk-very-secret-value" not in r for r in rendered)
+    assert s.reveal() == "sk-very-secret-value"
+    assert not ar.Secret("")
