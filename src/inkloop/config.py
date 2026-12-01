@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import sys
 import tomllib
@@ -19,7 +20,15 @@ from pathlib import Path
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 from inkloop.redaction import install_record_redaction, register_secret
 
@@ -81,6 +90,9 @@ class Secrets(_Strict):
 # ---------- settings ----------
 
 
+_HHMM = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+
+
 class ScheduleSettings(_Strict):
     write_time: str = "03:00"  # 每日写稿时间（本地时区）
     timezone: str = "Asia/Shanghai"
@@ -88,8 +100,7 @@ class ScheduleSettings(_Strict):
     @field_validator("write_time")
     @classmethod
     def _check_time(cls, v: str) -> str:
-        hh, sep, mm = v.partition(":")
-        if not (sep and hh.isdigit() and mm.isdigit() and 0 <= int(hh) < 24 and 0 <= int(mm) < 60):
+        if not _HHMM.fullmatch(v):
             raise ValueError("write_time 格式应为 HH:MM")
         return v
 
@@ -181,9 +192,7 @@ def load_secrets(path: Path | None = None) -> Secrets:
     _check_permissions(path)
     try:
         secrets = Secrets.model_validate(_read_toml(path))
-    except ConfigError:
-        raise
-    except Exception as e:
+    except ValidationError as e:
         # pydantic 的报错可能包含输入值，这里只保留字段位置
         raise ConfigError(f"密钥文件字段不合法: {path}（{_safe_error(e)}）") from None
     _register_all(secrets)
@@ -194,9 +203,7 @@ def load_settings(path: Path | None = None) -> Settings:
     path = path or (workspace_path() / "settings.toml")
     try:
         settings = Settings.model_validate(_read_toml(path))
-    except ConfigError:
-        raise
-    except Exception as e:
+    except ValidationError as e:
         raise ConfigError(f"settings 字段不合法: {path}（{_safe_error(e)}）") from None
     _register_all(settings)
     return settings

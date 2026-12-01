@@ -15,15 +15,29 @@ concurrency:
 
 jobs:
   lint:
+    # job 名称是分支保护的必需检查，不要改名；新检查作为步骤加进来
     name: lint (ruff + mypy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy
+      - name: 架构契约（import-linter）
+        run: uv run lint-imports
+      - name: 项目 AST 规则
+        run: uv run python -I scripts/check_ast_rules.py
+      - name: PR 卫生（改代码带测试、修 bug 带回归测试）
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: uv run python -I scripts/check_pr_hygiene.py --base "$BASE_SHA"
 
   test:
     name: test (${{ matrix.os }})
@@ -32,11 +46,21 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+    env:
+      HYPOTHESIS_PROFILE: ci  # 固定种子，结果可复现
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked
-      - run: uv run pytest
+      - name: 测试与覆盖率（全量 ≥ 90%）
+        run: uv run pytest --cov --cov-report=term --cov-report=xml
+      - name: 改动行覆盖率（≥ 90%）
+        if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: uv run diff-cover coverage.xml --compare-branch="origin/$BASE_REF" --fail-under=90
 
   security:
     name: security (secrets + personal data)

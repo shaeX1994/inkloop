@@ -27,6 +27,11 @@ from typing import Any
 
 DEFAULT_REPO = "shaeX1994/inkloop"
 
+MAX_ATTEMPTS = 3
+PAGE_SIZE = 100
+HTTP_TOO_MANY_REQUESTS = 429
+HTTP_SERVER_ERROR = 500
+
 # 审查机器人：PR 评论里机器人排在前面
 BOTS = ("coderabbitai[bot]", "sourcery-ai[bot]", "github-actions[bot]")
 
@@ -92,6 +97,7 @@ def _quote(text: str) -> str:
 def render_digest(
     repo: str,
     pr: int,
+    *,
     title: str,
     reviews: list[Comment],
     inline: list[Comment],
@@ -144,16 +150,18 @@ def _get(url: str, token: str | None) -> Any:
     headers = {"Accept": "application/vnd.github+json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    for attempt in range(3):
+    for attempt in range(MAX_ATTEMPTS):
+        last = attempt == MAX_ATTEMPTS - 1
         req = urllib.request.Request(url, headers=headers)  # noqa: S310 - 固定 https 端点
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            if (e.code != 429 and e.code < 500) or attempt == 2:
+            retryable = e.code == HTTP_TOO_MANY_REQUESTS or e.code >= HTTP_SERVER_ERROR
+            if not retryable or last:
                 raise
         except (urllib.error.URLError, TimeoutError):
-            if attempt == 2:
+            if last:
                 raise
         time.sleep(2**attempt * 3)
     raise RuntimeError("unreachable")
@@ -165,13 +173,13 @@ def _get_all(url: str, token: str | None) -> list[dict[str, Any]]:
     sep = "&" if "?" in url else "?"
     page = 1
     while True:
-        batch = _get(f"{url}{sep}per_page=100&page={page}", token)
+        batch = _get(f"{url}{sep}per_page={PAGE_SIZE}&page={page}", token)
         if not isinstance(batch, list) or not batch:
             break
         for item in batch:
             if isinstance(item, dict):
                 seen.setdefault(item.get("id", id(item)), item)
-        if len(batch) < 100:
+        if len(batch) < PAGE_SIZE:
             break
         page += 1
     return list(seen.values())
@@ -208,7 +216,9 @@ def fetch(repo: str, pr: int, token: str | None) -> str:
         ),
         key=lambda c: c.author not in BOTS,  # 机器人在前，人类评论保留在后
     )
-    return render_digest(repo, pr, str(meta.get("title", "")), reviews, inline, notes)
+    return render_digest(
+        repo, pr, title=str(meta.get("title", "")), reviews=reviews, inline=inline, notes=notes
+    )
 
 
 def main(argv: list[str]) -> int:
