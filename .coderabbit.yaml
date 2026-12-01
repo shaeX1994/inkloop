@@ -2,6 +2,12 @@
 # 文档：https://docs.coderabbit.ai/reference/configuration
 language: "zh-CN"
 
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "docs/principles.md"
+
 reviews:
   profile: "assertive"          # 严格模式，问题宁多勿漏
   high_level_summary: true
@@ -31,6 +37,7 @@ reviews:
   path_instructions:
     - path: "**/*.py"
       instructions: |
+        以仓库根目录 docs/principles.md 中的工程原则为审查依据，指出问题时注明违反了哪一条。
         这是一个会自动调用外部 API（Gemini、飞书、微信公众号）的无人值守服务，请重点审查：
         1. 密钥安全：任何密钥都不得以明文出现在日志、异常信息、print、repr、返回值中；
            密钥必须使用 SecretStr，只在调用外部 API 的那一刻 get_secret_value()。

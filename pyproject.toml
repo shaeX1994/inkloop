@@ -76,7 +76,7 @@ max-statements = 60
 python_version = "3.11"
 strict = true
 mypy_path = "src"
-packages = ["inkloop"]
+files = ["src/inkloop", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
