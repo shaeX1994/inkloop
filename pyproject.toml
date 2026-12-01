@@ -19,6 +19,10 @@ dev = [
     "mypy>=1.11",
     "pytest>=8.0",
     "pre-commit>=3.7",
+    "pytest-cov>=5",
+    "diff-cover>=9",
+    "hypothesis>=6.100",
+    "import-linter>=2.1",
 ]
 
 [build-system]
@@ -34,11 +38,36 @@ target-version = "py311"
 src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF"]
-ignore = ["RUF001", "RUF002", "RUF003"]  # 允许中文全角标点
+# 规则选择见 docs/quality.md「硬约束层」。新增规则前先确认现有代码能通过。
+select = [
+    "E", "F", "W", "I", "UP",    # 基础
+    "B", "BLE", "TRY", "PIE",    # 缺陷与异常处理：禁止盲目捕获、空 except
+    "S",                         # 安全（bandit）
+    "SIM", "C4", "RET", "PERF",  # 简化与性能
+    "PL",                        # pylint 子集
+    "PT",                        # pytest 规范
+    "ARG", "ERA",                # 未用参数、注释掉的代码
+    "PTH",                       # 用 pathlib（Windows 兼容）
+    "DTZ",                       # 禁止无时区的 datetime（定时任务必须带时区）
+    "T20",                       # 产品代码禁止 print，走 logging（才能脱敏）
+    "G", "LOG",                  # logging 用法
+    "RUF",
+]
+ignore = [
+    "RUF001", "RUF002", "RUF003",  # 允许中文全角标点
+    "TRY003",                      # 异常消息用中文长句是项目惯例
+    "TRY301",                      # 在 try 内抛出再统一转换是边界处理的惯用写法
+    "PLR0913",                     # 参数个数由 mypy 与审查把关
+]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S105", "S106", "S603", "S607"]
+"tests/**" = ["S101", "S105", "S106", "S603", "S607", "PLR2004", "PLC0415", "ARG"]
+"scripts/**" = ["T201", "PLC0415"]  # 命令行脚本允许 print
+"src/inkloop/cli.py" = ["T201"]     # CLI 输出统一经过 redact
+
+[tool.ruff.lint.pylint]
+max-branches = 15
+max-statements = 60
 
 [tool.mypy]
 python_version = "3.11"
@@ -49,3 +78,37 @@ packages = ["inkloop"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+# 架构契约：违反即 CI 失败。见 docs/quality.md「硬约束层」。
+[tool.importlinter]
+root_package = "inkloop"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "分层：上层可以依赖下层，反之不行"
+type = "layers"
+layers = [
+    "inkloop.cli",
+    "inkloop.adapters",
+    "inkloop.core",
+    "inkloop.ports",
+    "inkloop.config",
+    "inkloop.redaction",
+]
+
+[[tool.importlinter.contracts]]
+name = "core 与 ports 不依赖厂商 SDK 和网络库"
+type = "forbidden"
+source_modules = ["inkloop.core", "inkloop.ports"]
+forbidden_modules = ["google", "openai", "lark_oapi", "httpx", "requests", "urllib"]
+allow_indirect_imports = true
+
+[tool.coverage.run]
+source = ["src/inkloop", "scripts"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90  # 全量门槛；PR 改动行另由 diff-cover 要求 ≥ 90%（见 CI）
+show_missing = true
+skip_covered = true
+exclude_also = ["if __name__ == .__main__.:", "raise RuntimeError\\(\"unreachable\"\\)"]

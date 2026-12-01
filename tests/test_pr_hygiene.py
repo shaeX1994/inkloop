@@ -1,0 +1,73 @@
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+_spec = importlib.util.spec_from_file_location(
+    "check_pr_hygiene", Path(__file__).resolve().parents[1] / "scripts" / "check_pr_hygiene.py"
+)
+assert _spec
+assert _spec.loader
+hyg = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(hyg)
+
+
+def _rules(title: str, changed: list[str], body: str = "") -> list[str]:
+    return [p.split()[0] for p in hyg.check(title, body, changed)]
+
+
+@pytest.mark.parametrize(
+    ("title", "changed", "expected"),
+    [
+        ("feat: 新功能", ["src/inkloop/core/a.py"], ["HYG001"]),
+        ("feat: 新功能", ["src/inkloop/core/a.py", "tests/test_a.py"], []),
+        ("fix: 修复", ["src/inkloop/core/a.py"], ["HYG001", "HYG002"]),
+        ("fix(config): 修复", ["docs/a.md"], ["HYG002"]),
+        ("Fix!: 修复", ["tests/test_a.py", "src/inkloop/a.py"], []),
+        ("docs: 文档", ["docs/a.md", "AGENTS.md"], []),
+        ("ci: 调整", ["scripts/x.py"], ["HYG001"]),
+        ("feat: prefix", ["src/inkloop/a.md"], []),  # 非 .py 不要求
+    ],
+)
+def test_rules(title: str, changed: list[str], expected: list[str]) -> None:
+    assert _rules(title, changed) == expected
+
+
+def test_waiver_requires_reason() -> None:
+    assert _rules("fix: x", ["src/a.py"], body="说明\nno-test: 只改了注释\n") == []
+    assert _rules("fix: x", ["src/a.py"], body="no-test:\n") == ["HYG001", "HYG002"]
+
+
+def _git(repo: Path, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+def test_main_reads_changed_files_from_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _git(tmp_path, "config", "user.email", "t@example.com")
+    _git(tmp_path, "config", "user.name", "t")
+    (tmp_path / "README.md").write_text("x", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "base")
+    base = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "模块.py").write_text("x = 1\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "change")
+
+    monkeypatch.chdir(tmp_path)
+    assert hyg.changed_files(base) == ["src/模块.py"]  # 中文路径不被转义
+    monkeypatch.setenv("PR_TITLE", "fix: 修复")
+    monkeypatch.setenv("PR_BODY", "")
+    assert hyg.main(["--base", base]) == 1
+    assert "HYG002" in capsys.readouterr().out
+    monkeypatch.setenv("PR_BODY", "no-test: 演示")
+    assert hyg.main(["--base", base]) == 0

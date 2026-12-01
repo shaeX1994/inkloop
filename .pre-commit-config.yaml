@@ -19,6 +19,17 @@ repos:
         entry: python scripts/check_personal_data.py
         language: system
         pass_filenames: true
+      - id: import-linter
+        name: 架构契约
+        entry: uv run lint-imports
+        language: system
+        pass_filenames: false
+        types: [python]
+      - id: ast-rules
+        name: 项目 AST 规则
+        entry: python scripts/check_ast_rules.py
+        language: system
+        types: [python]
       - id: mypy
         name: mypy
         entry: uv run mypy
