@@ -120,6 +120,9 @@ class Settings(_Strict):
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
+    # Windows 上打开目录抛 PermissionError 而不是 IsADirectoryError，先显式判断
+    if path.is_dir():
+        raise ConfigError(f"配置路径是目录而不是文件: {path}")
     try:
         with path.open("rb") as f:
             return tomllib.load(f)

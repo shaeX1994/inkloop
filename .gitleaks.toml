@@ -1,0 +1,8 @@
+# 在默认规则基础上，放行测试中故意构造的假凭据（用于验证脱敏）。
+# 只放行 tests/ 目录；其他位置的任何疑似密钥仍会拦截。
+[extend]
+useDefault = true
+
+[allowlist]
+description = "测试夹具中的假凭据"
+paths = ['''^tests/''']
