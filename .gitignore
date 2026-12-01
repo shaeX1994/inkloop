@@ -17,6 +17,8 @@ dist/
 .mypy_cache/
 .ruff_cache/
 .coverage
+coverage.xml
+.hypothesis/
 htmlcov/
 
 # ---- 编辑器 ----

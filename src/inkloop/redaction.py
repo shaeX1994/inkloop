@@ -30,9 +30,9 @@ def _mask_value(m: re.Match[str]) -> str:
 # (模式, 替换函数)。替换时保留键名/前缀，只遮住值，方便排查。
 _RULES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], str]], ...] = (
     # Google / Gemini API key
-    (re.compile(r"AIza[0-9A-Za-z_\-]{35}"), lambda m: MASK),
+    (re.compile(r"AIza[0-9A-Za-z_\-]{35}"), lambda _m: MASK),
     # OpenAI 风格的 key
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), lambda m: MASK),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), lambda _m: MASK),
     # key=value / key: value / "key": "value"（含 JSON、查询参数、YAML）
     # 带引号的值匹配到对应的结束引号（支持转义），不带引号的值到分隔符为止
     (
@@ -114,7 +114,7 @@ class RedactingFormatter(logging.Formatter):
 
 
 _factory_lock = threading.Lock()
-_factory_installed = False
+_factory_installed = threading.Event()
 
 
 def install_record_redaction() -> None:
@@ -122,9 +122,8 @@ def install_record_redaction() -> None:
 
     幂等：重复调用只安装一次。加载任何密钥时会自动调用。
     """
-    global _factory_installed
     with _factory_lock:
-        if _factory_installed:
+        if _factory_installed.is_set():
             return
         base_factory = logging.getLogRecordFactory()
 
@@ -132,7 +131,7 @@ def install_record_redaction() -> None:
             record = base_factory(*args, **kwargs)
             try:
                 record.msg = redact(record.getMessage())
-            except Exception:
+            except Exception:  # noqa: BLE001 - 用户参数可能引发任意异常，日志系统不能因此中断
                 # 格式化失败时不保留原始参数，避免后续 handler 重试格式化时把它们原样输出
                 record.msg = "<日志格式化失败，原始内容已隐藏>"
             record.args = None
@@ -143,7 +142,7 @@ def install_record_redaction() -> None:
             return record
 
         logging.setLogRecordFactory(factory)
-        _factory_installed = True
+        _factory_installed.set()
 
 
 def setup_logging(level: int = logging.INFO) -> None:
