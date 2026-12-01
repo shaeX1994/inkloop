@@ -21,10 +21,10 @@ def _file_diff(path: str, added: int) -> str:
     )
 
 
-def test_filter_diff_drops_lockfiles() -> None:
-    diff = _file_diff("uv.lock", 500) + _file_diff("src/a.py", 3)
+def test_filter_diff_drops_images() -> None:
+    diff = _file_diff("docs/logo.png", 500) + _file_diff("src/a.py", 3)
     out = ar.filter_diff(diff)
-    assert "uv.lock" not in out
+    assert "logo.png" not in out
     assert "src/a.py" in out
 
 
@@ -178,7 +178,7 @@ def test_empty_diff_passes_without_calls() -> None:
     def never(_: list[dict[str, str]]) -> str:
         raise AssertionError("不应调用模型")
 
-    result = ar.run_review("i", "p", _file_diff("uv.lock", 3), never, _ok_scan, _no_personal)
+    result = ar.run_review("i", "p", _file_diff("docs/logo.png", 3), never, _ok_scan, _no_personal)
     assert result.verdict == "PASS"
 
 
@@ -261,8 +261,9 @@ def test_main_fork_fails_closed(
     monkeypatch.setenv("IS_FORK", "true")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-be-used")
     assert ar.main() == 1
-    out = capsys.readouterr().out
-    assert "verdict=ERROR" in out and "fork" in out
+    captured = capsys.readouterr()
+    assert "verdict=ERROR" in captured.out and "fork" in captured.out
+    assert "sk-should-not-be-used" not in captured.out + captured.err
 
 
 def test_main_without_key_fails_closed(
@@ -329,3 +330,124 @@ def test_upsert_creates_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ar.urllib.request, "urlopen", fake.urlopen)
     ar.upsert_pr_comment("o/r", "1", "t", "新结论")
     assert [c[0] for c in fake.calls if c[0] != "GET"] == ["POST"]
+
+
+def test_lockfile_changes_are_summarized_not_dropped() -> None:
+    lock = (
+        "diff --git a/uv.lock b/uv.lock\n--- a/uv.lock\n+++ b/uv.lock\n@@ -1,4 +1,4 @@\n"
+        " [[package]]\n"
+        '-name = "requests"\n-version = "2.31.0"\n'
+        '+name = "requests"\n+version = "9.9.9"\n'
+        '+source = { registry = "https://evil.example.com/simple" }\n'
+        '+sdist = { hash = "sha256:abc" }\n'
+    )
+    out = ar.filter_diff(lock)
+    assert '+version = "9.9.9"' in out and "evil.example.com" in out  # 依赖变更送审
+    assert "sdist" not in out  # 其余噪声去掉
+
+
+def test_unparseable_path_blocks_sending() -> None:
+    diff = 'diff --git "a/odd path" "b/odd path"\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+x\n'
+    result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, _no_personal)
+    assert result.verdict == "ERROR"
+    assert any("无法解析" in e for e in result.errors)
+
+
+def test_principle_shown_in_comment() -> None:
+    f = ar.Finding("S1", "skeptic", "high", "a.py:1", "问题", "建议", "make-operations-idempotent")
+    result = ar.ReviewResult(
+        "REJECT", "", findings=[f], decisions={"S1": ar.Decision("S1", True, "")}
+    )
+    assert "原则：make-operations-idempotent" in ar.render_comment(result, "m")
+
+
+class _FakeOpener:
+    def __init__(self, outcomes: list[object]) -> None:
+        self.outcomes = outcomes
+        self.calls = 0
+
+    def open(self, req: object, timeout: int = 0) -> object:
+        import io
+
+        self.calls += 1
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        resp = io.BytesIO(json.dumps(outcome).encode("utf-8"))
+        resp.__enter__ = lambda: resp  # type: ignore[method-assign]
+        resp.__exit__ = lambda *a: None  # type: ignore[method-assign]
+        return resp
+
+
+def _http_error(code: int) -> Exception:
+    return ar.urllib.error.HTTPError("https://x", code, "err", {}, None)  # type: ignore[arg-type]
+
+
+def _ok(content: object) -> dict[str, object]:
+    return {"choices": [{"message": {"content": content}}]}
+
+
+@pytest.fixture
+def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ar.time, "sleep", lambda _: None)
+
+
+@pytest.mark.usefixtures("_no_sleep")
+@pytest.mark.parametrize(
+    ("outcomes", "expected_calls", "ok"),
+    [
+        ([_http_error(429), _http_error(503), _ok("{}")], 3, True),  # 可重试错误后成功
+        ([_http_error(302)], 1, False),  # 重定向不跟随、不重试
+        ([_http_error(401)], 1, False),  # 其他 4xx 不重试
+        ([_http_error(500)] * 3, 3, False),  # 重试用尽
+    ],
+)
+def test_chat_retry_policy(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[object], expected_calls: int, ok: bool
+) -> None:
+    opener = _FakeOpener(list(outcomes))
+    monkeypatch.setattr(ar.urllib.request, "build_opener", lambda *_: opener)
+    chat = ar.make_openai_chat("sk-secret-in-test-123", "m")
+    if ok:
+        assert chat([]) == "{}"
+    else:
+        with pytest.raises(RuntimeError) as ei:
+            chat([])
+        assert "sk-secret-in-test-123" not in str(ei.value)
+    assert opener.calls == expected_calls
+
+
+@pytest.mark.usefixtures("_no_sleep")
+def test_chat_missing_content_is_protocol_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    opener = _FakeOpener([_ok(None)])
+    monkeypatch.setattr(ar.urllib.request, "build_opener", lambda *_: opener)
+    with pytest.raises(ar.ReviewProtocolError):
+        ar.make_openai_chat("k", "m")([])
+
+
+@pytest.mark.usefixtures("_no_sleep")
+def test_main_publish_failure_fails_check(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("IS_FORK", "false")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-leak-456")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_token_should_not_leak")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("PR_NUMBER", "1")
+    monkeypatch.setenv("BASE_SHA", "a")
+    monkeypatch.setenv("HEAD_SHA", "b")
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(ar, "_git_diff", lambda *a: "")  # 空 diff → PASS
+
+    def fail(*_: object) -> None:
+        raise OSError("network down")
+
+    monkeypatch.setattr(ar, "upsert_pr_comment", fail)
+    assert ar.main() == 1  # 结论是 PASS，但评论没发出去，检查仍失败
+    captured = capsys.readouterr()
+    written = summary.read_text(encoding="utf-8")
+    assert "published=False" in captured.out
+    assert "发布失败" in written
+    for secret in ("sk-should-not-leak-456", "ghs_token_should_not_leak"):
+        assert secret not in captured.out + captured.err + written

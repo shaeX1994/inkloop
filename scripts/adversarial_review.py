@@ -42,7 +42,10 @@ Verdict = Literal["PASS", "CONTESTED", "REJECT", "ERROR"]
 COMMENT_MARKER = "<!-- inkloop:adversarial-review -->"
 DEFAULT_MODEL = "gpt-6.2-astra"
 MAX_DIFF_CHARS = 150_000
-IGNORED_PATHS = re.compile(r"(^|/)(uv\.lock|.*\.lock|.*\.png|.*\.jpg|.*\.ico)$")
+IGNORED_PATHS = re.compile(r"(^|/)(.*\.png|.*\.jpg|.*\.ico)$")
+# 锁文件太长，不整篇送审，但依赖变更必须被看到：只保留包名、版本、来源的增删行
+LOCK_PATHS = re.compile(r"(^|/)(uv\.lock|.*\.lock)$")
+_LOCK_KEEP = re.compile(r"^[+-]\s*(name|version|source)\s*=")
 SEVERITIES: tuple[Severity, ...] = ("high", "medium", "low")
 
 
@@ -122,8 +125,21 @@ def split_diff(diff: str) -> list[tuple[str, str]]:
     return parts
 
 
+def _summarize_lock_chunk(chunk: str) -> str:
+    lines = chunk.splitlines(keepends=True)
+    header = [ln for ln in lines[:4] if ln.startswith(("diff --git", "---", "+++"))]
+    kept = [ln for ln in lines if _LOCK_KEEP.match(ln)]
+    note = "# [锁文件已摘要：只保留 name / version / source 的增删行]\n"
+    return "".join(header) + note + "".join(kept)
+
+
 def filter_diff(diff: str) -> str:
-    return "".join(chunk for path, chunk in split_diff(diff) if not IGNORED_PATHS.search(path))
+    out: list[str] = []
+    for path, chunk in split_diff(diff):
+        if IGNORED_PATHS.search(path):
+            continue
+        out.append(_summarize_lock_chunk(chunk) if LOCK_PATHS.search(path) else chunk)
+    return "".join(out)
 
 
 def diff_stats(diff: str) -> tuple[int, int]:
@@ -343,7 +359,7 @@ def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
                 f.severity,
                 LENSES[f.lens].name,
                 f.location,
-                f.description,
+                f.description + (f"（原则：{f.principle}）" if f.principle else ""),
                 f.recommendation,
                 judge,
             ]
@@ -441,7 +457,7 @@ def make_openai_chat(api_key: str, model: str, base_url: str | None = None) -> C
             {"model": model, "messages": messages, "response_format": {"type": "json_object"}}
         ).encode("utf-8")
         last_error = ""
-        for attempt in range(4):
+        for attempt in range(3):  # 单次调用最长约 3×180s + 15s 退避，需小于 workflow 超时
             req = urllib.request.Request(  # noqa: S310 - 已校验为 https
                 url,
                 data=payload,
@@ -449,7 +465,7 @@ def make_openai_chat(api_key: str, model: str, base_url: str | None = None) -> C
                 method="POST",
             )
             try:
-                with opener.open(req, timeout=300) as resp:
+                with opener.open(req, timeout=180) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
                 content = body["choices"][0]["message"]["content"]
                 if not isinstance(content, str):
@@ -533,7 +549,9 @@ def run_review(
 
     # 发送前检查：实际要发出去的材料（含 PR 描述、diff 删除行）不能带凭据或个人数据
     try:
-        blocked = [f"个人数据路径：{p}" for p in personal_check([p for p, _ in split_diff(diff)])]
+        paths = [p for p, _ in split_diff(diff)]
+        blocked = ["存在无法解析的文件路径，无法确认是否涉及个人数据"] if "?" in paths else []
+        blocked += [f"个人数据路径：{p}" for p in personal_check([p for p in paths if p != "?"])]
         blocked += [f"疑似凭据，{h}" for h in scan(f"{intent}\n{diff}")]
     except Exception as e:
         return ReviewResult("ERROR", summary, errors=[f"发送前检查失败：{type(e).__name__}: {e}"])
@@ -575,6 +593,8 @@ def _git_diff(repo_dir: str, base: str, head: str) -> str:
     out = subprocess.run(  # noqa: S603 - 参数固定，PR 内容只作为 git 对象读取
         [  # noqa: S607
             "git",
+            "-c",
+            "core.quotePath=false",  # 中文路径不转义，否则解析不出路径
             "-C",
             repo_dir,
             "diff",
