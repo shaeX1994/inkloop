@@ -535,6 +535,7 @@ def test_main_publish_failure_fails_check(
         raise OSError("network down")
 
     monkeypatch.setattr(ar, "upsert_pr_comment", fail)
+    monkeypatch.setattr(ar, "record_backlog", lambda *a: None)
     assert ar.main() == 1  # 结论是 PASS，但评论没发出去，检查仍失败
     captured = capsys.readouterr()
     written = summary.read_text(encoding="utf-8")
@@ -642,3 +643,74 @@ def test_secret_never_shows_in_text() -> None:
     assert all("sk-very-secret-value" not in r for r in rendered)
     assert s.reveal() == "sk-very-secret-value"
     assert not ar.Secret("")
+
+
+# ---------------------------------------------------------------- 待办记录（Medium / Low）
+
+
+def _backlog_result() -> object:
+    fs = [
+        ar.Finding("S1", "skeptic", "high", "a.py:1", "高", "修"),
+        ar.Finding("S2", "skeptic", "medium", "a.py:2", "中", "修"),
+        ar.Finding("S3", "skeptic", "low", "a.py:3", "低-误报", "无"),
+        ar.Finding("S4", "skeptic", "critical", "a.py:4", "待验证的严重问题", "补测试"),
+    ]
+    ds = {
+        "S1": ar.Decision("S1", "confirmed", ""),
+        "S2": ar.Decision("S2", "confirmed", ""),
+        "S3": ar.Decision("S3", "rejected", "第 3 行已处理"),
+        "S4": ar.Decision("S4", "needs_verification", "缺调用方"),
+    }
+    return ar.ReviewResult("REJECT", "", fs, ds)
+
+
+def test_backlog_keeps_medium_low_and_pending_drops_rejected() -> None:
+    ids = [f.id for f, _ in ar.backlog_items(_backlog_result())]
+    assert ids == ["S2", "S4"]  # high 成立的走修复流程；不成立的 low 不进待办
+
+
+class _FakeGitHub:
+    def __init__(self, issues: list[dict[str, object]], comments: list[dict[str, object]]) -> None:
+        self.issues, self.comments = issues, comments
+        self.writes: list[tuple[str, str, dict[str, str] | None]] = []
+
+    def __call__(self, url: str, method: str, data: dict[str, str] | None = None) -> object:
+        if method == "GET":
+            if "page=1" not in url:
+                return []
+            return self.comments if "/comments" in url else self.issues
+        self.writes.append((method, url, data))
+        return {"number": 7}
+
+
+def test_record_backlog_creates_issue_and_comment(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeGitHub([], [])
+    monkeypatch.setattr(ar, "_github", lambda _t: fake)
+    ar.record_backlog("o/r", "12", ar.Secret("t"), _backlog_result(), "abcdef1")
+    methods = [(m, u.rsplit("/", 2)[-2:]) for m, u, _ in fake.writes]
+    assert methods == [("POST", ["r", "issues"]), ("POST", ["7", "comments"])]
+    body = fake.writes[1][2]
+    assert body is not None
+    assert body["body"].startswith(ar.BACKLOG_MARKER + " pr=12\n")
+
+
+def test_record_backlog_updates_own_comment_for_same_pr_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    issue = {"number": 7, "title": ar.BACKLOG_TITLE}
+    comments = [
+        _comment(1, ar.BOT_LOGIN, f"{ar.BACKLOG_MARKER} pr=123\n别的 PR"),
+        _comment(2, ar.BOT_LOGIN, f"{ar.BACKLOG_MARKER} pr=12\n旧条目"),
+    ]
+    fake = _FakeGitHub([issue], comments)
+    monkeypatch.setattr(ar, "_github", lambda _t: fake)
+    clean = ar.ReviewResult("PASS", "")
+    ar.record_backlog("o/r", "12", ar.Secret("t"), clean, "abcdef1")
+    assert [(m, u) for m, u, _ in fake.writes] == [("PATCH", "https://api.github.com/c/2")]
+
+
+def test_record_backlog_noop_when_nothing_to_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = _FakeGitHub([], [])
+    monkeypatch.setattr(ar, "_github", lambda _t: fake)
+    ar.record_backlog("o/r", "12", ar.Secret("t"), ar.ReviewResult("PASS", ""), "abcdef1")
+    assert fake.writes == []

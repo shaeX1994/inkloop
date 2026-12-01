@@ -637,13 +637,14 @@ def make_openai_chat(api_key: Secret, model: str, base_url: str | None = None) -
 BOT_LOGIN = "github-actions[bot]"
 
 
-def upsert_pr_comment(repo: str, pr: str, token: Secret, body: str) -> None:
-    """找到本工作流此前发的评论（作者为 Actions 机器人且首行是标记）原地更新，否则新建。
+BACKLOG_TITLE = "跨模型审查待办（Medium / Low，等所有者集中审查）"
+BACKLOG_MARKER = "<!-- inkloop:review-backlog -->"
+BACKLOG_SEVERITIES = frozenset({"medium", "low"})
 
-    带令牌的请求不跟随重定向，避免令牌被转发到别的源。
-    """
+
+def _github(token: Secret) -> Callable[[str, str, dict[str, str] | None], Any]:
+    """带令牌的 GitHub REST 调用。不跟随重定向，避免令牌被转发到别的源。"""
     opener = urllib.request.build_opener(_NoRedirect)
-    api = f"https://api.github.com/repos/{repo}/issues/{pr}/comments"
     headers = {
         "Authorization": f"Bearer {token.reveal()}",
         "Accept": "application/vnd.github+json",
@@ -660,21 +661,112 @@ def upsert_pr_comment(repo: str, pr: str, token: Secret, body: str) -> None:
         with opener.open(req, timeout=60) as resp:
             return json.loads(resp.read().decode("utf-8") or "null")
 
+    return call
+
+
+def _paged(call: Callable[[str, str, dict[str, str] | None], Any], url: str) -> Any:
+    sep = "&" if "?" in url else "?"
     page = 1
     while True:
-        batch = call(f"{api}?per_page=100&page={page}", "GET") or []
-        for c in batch:
-            if (
-                isinstance(c, dict)
-                and str((c.get("user") or {}).get("login", "")) == BOT_LOGIN
-                and str(c.get("body", "")).startswith(COMMENT_MARKER)
-            ):
-                call(str(c["url"]), "PATCH", {"body": body})
-                return
+        batch = call(f"{url}{sep}per_page={PAGE_SIZE}&page={page}", "GET", None) or []
+        yield from batch
         if len(batch) < PAGE_SIZE:
-            break
+            return
         page += 1
-    call(api, "POST", {"body": body})
+
+
+def _upsert_marked_comment(
+    call: Callable[[str, str, dict[str, str] | None], Any],
+    comments_api: str,
+    marker: str,
+    body: str,
+    *,
+    create: bool = True,
+) -> None:
+    """找到本工作流此前发的、首行是 marker 的评论原地更新；没有则（create 时）新建。"""
+    for c in _paged(call, comments_api):
+        if (
+            isinstance(c, dict)
+            and str((c.get("user") or {}).get("login", "")) == BOT_LOGIN
+            and str(c.get("body", "")).startswith(marker)
+        ):
+            call(str(c["url"]), "PATCH", {"body": body})
+            return
+    if create:
+        call(comments_api, "POST", {"body": body})
+
+
+def upsert_pr_comment(repo: str, pr: str, token: Secret, body: str) -> None:
+    """找到本工作流此前发的评论（作者为 Actions 机器人且首行是标记）原地更新，否则新建。"""
+    call = _github(token)
+    _upsert_marked_comment(
+        call, f"https://api.github.com/repos/{repo}/issues/{pr}/comments", COMMENT_MARKER, body
+    )
+
+
+def backlog_items(result: ReviewResult) -> list[tuple[Finding, Decision | None]]:
+    """要留给所有者集中审查的条目：未被判为不成立的 medium/low，以及所有待验证项。"""
+    items = []
+    for f in result.findings:
+        d = result.decisions.get(f.id)
+        status = d.status if d else None
+        if (f.severity in BACKLOG_SEVERITIES and status != "rejected") or (
+            status == "needs_verification"
+        ):
+            items.append((f, d))
+    return items
+
+
+def render_backlog(result: ReviewResult, pr: str, head_sha: str) -> str:
+    marker = f"{BACKLOG_MARKER} pr={pr}"
+    items = backlog_items(result)
+    lines = [marker, f"### PR #{pr}（受审提交 `{head_sha[:7]}`）", ""]
+    if not items:
+        lines.append("最新一轮审查没有待集中审查的条目（之前的条目已修复或不再出现）。")
+        return "\n".join(lines)
+    lines += ["| 严重度 | 归类 | 位置 | 问题 | 建议 |", "|---|---|---|---|---|"]
+    for f, d in items:
+        status = STATUS_TEXT[d.status] + (f"：{d.reason}" if d.reason else "") if d else "未分诊"
+        cells = [f.severity, status, f.location, f.description, f.recommendation]
+        lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
+    return "\n".join(lines)
+
+
+def record_backlog(repo: str, pr: str, token: Secret, result: ReviewResult, head_sha: str) -> None:
+    """把 medium/low 与待验证项记到一个常驻 issue，每个 PR 一条评论、随最新一轮更新。
+
+    PR 上的审查评论每轮会被覆盖，这里保证这些条目不丢，等所有者集中审查。
+    """
+    call = _github(token)
+    issues_api = f"https://api.github.com/repos/{repo}/issues"
+    issue = next(
+        (
+            i
+            for i in _paged(call, f"{issues_api}?state=open&creator={BOT_LOGIN}")
+            if isinstance(i, dict) and i.get("title") == BACKLOG_TITLE and "pull_request" not in i
+        ),
+        None,
+    )
+    has_items = bool(backlog_items(result))
+    if issue is None:
+        if not has_items:
+            return
+        issue = call(
+            issues_api,
+            "POST",
+            {
+                "title": BACKLOG_TITLE,
+                "body": "跨模型审查中未阻断合并的 Medium / Low 问题和待验证项，按 PR 汇总。"
+                "处理完一条就在对应评论里勾掉或回复；全部处理完可关闭本 issue。",
+            },
+        )
+    _upsert_marked_comment(
+        call,
+        f"{issues_api}/{issue['number']}/comments",
+        f"{BACKLOG_MARKER} pr={pr}\n",
+        render_backlog(result, pr, head_sha),
+        create=has_items,
+    )
 
 
 # ---------------------------------------------------------------- core
@@ -820,6 +912,15 @@ def main() -> int:
         if not published and summary_file:
             with Path(summary_file).open("a", encoding="utf-8") as f:
                 f.write("\n> PR 评论发布失败：PR 上的审查评论可能不是本次提交的结果。\n")
+    if repo and pr and token and result.verdict != "ERROR":
+        try:
+            record_backlog(repo, pr, token, result, head_sha)
+        except Exception as e:  # noqa: BLE001 - 待办记录失败只告警，不改变审查结论
+            warning = f"> ⚠️ 审查待办未能写入 issue：{type(e).__name__}，请人工查看本次 PR 评论。"
+            print(warning, file=sys.stderr)
+            if summary_file:
+                with Path(summary_file).open("a", encoding="utf-8") as f:
+                    f.write("\n" + warning + "\n")
     print(f"verdict={result.verdict} published={published}")
     return 0 if result.verdict in ("PASS", "CONTESTED") and published else 1
 
