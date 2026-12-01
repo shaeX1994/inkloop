@@ -44,7 +44,7 @@ ignore = ["RUF001", "RUF002", "RUF003"]  # 允许中文全角标点
 python_version = "3.11"
 strict = true
 mypy_path = "src"
-packages = ["inkloop"]
+files = ["src/inkloop", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

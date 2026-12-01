@@ -54,6 +54,9 @@ uv run inkloop doctor
 | 1. 确定性检查 | ruff、mypy strict、pytest（Linux + Windows） | 代码规范、类型错误、功能回归 |
 | 2. 安全扫描 | gitleaks、个人数据守卫、GitHub CodeQL（security-extended） | 密钥泄露、个人数据入库、注入等安全漏洞 |
 | 3. AI 代码审查 | CodeRabbit（`.coderabbit.yaml`） | 逻辑缺陷、可靠性、设计问题；有 major 及以上问题时 request changes，阻止合并 |
+| 4. 跨模型对抗审查 | OpenAI 模型（`scripts/adversarial_review.py`） | 代码由 Claude 编写，换另一家模型从 Skeptic / Architect / Minimalist 三个视角挑刺；有被主审确认的 high 问题时 REJECT，阻止合并 |
+
+两层 AI 审查都以 [`docs/principles.md`](docs/principles.md) 的工程原则为依据。
 
 规则：
 - CodeRabbit 审查通过后自动 approve，这是合并必需的那 1 个 approval；有新提交时旧 approval 失效，重新审查。
