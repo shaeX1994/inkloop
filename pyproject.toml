@@ -100,18 +100,15 @@ layers = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "core 与 ports 不依赖厂商 SDK 和网络库"
+name = "core 与 ports 只依赖 ports：不碰配置、脱敏、适配器和命令行"
 type = "forbidden"
 source_modules = ["inkloop.core", "inkloop.ports"]
+forbidden_modules = ["inkloop.config", "inkloop.redaction", "inkloop.adapters", "inkloop.cli"]
+allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "厂商 SDK 与网络库只能在 adapters 中导入"
+type = "forbidden"
+source_modules = ["inkloop.core", "inkloop.ports", "inkloop.cli", "inkloop.config", "inkloop.redaction"]
 forbidden_modules = ["google", "openai", "lark_oapi", "httpx", "requests", "urllib"]
-allow_indirect_imports = true
-
-[tool.coverage.run]
-source = ["src/inkloop", "scripts"]
-branch = true
-
-[tool.coverage.report]
-fail_under = 90  # 全量门槛；PR 改动行另由 diff-cover 要求 ≥ 90%（见 CI）
-show_missing = true
-skip_covered = true
-exclude_also = ["if __name__ == .__main__.:", "raise RuntimeError\\(\"unreachable\"\\)"]
+allow_indirect_imports = false

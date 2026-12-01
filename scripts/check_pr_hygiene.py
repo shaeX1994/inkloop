@@ -19,13 +19,18 @@ import subprocess
 import sys
 
 _FIX_TITLE = re.compile(r"^fix(\([^)]*\))?!?:", re.IGNORECASE)
-_WAIVER = re.compile(r"^\s*no-test:\s*\S", re.IGNORECASE | re.MULTILINE)
+# 理由必须和 no-test: 在同一行（只允许水平空白），不能借用下一行的内容
+_WAIVER = re.compile(r"^[ \t]*no-test:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
 
 
-def check(title: str, body: str, changed: list[str]) -> list[str]:
+def check(
+    title: str, body: str, changed: list[str], tests_added_or_modified: list[str]
+) -> list[str]:
+    """changed：全部改动的文件；tests_added_or_modified：新增 / 修改 / 改名后的文件（不含删除）。"""
     if _WAIVER.search(body or ""):
         return []
-    touches_tests = any(p.startswith("tests/") for p in changed)
+    # 只删测试不算"带了测试"
+    touches_tests = any(p.startswith("tests/") for p in tests_added_or_modified)
     touches_code = any(p.endswith(".py") and p.startswith(("src/", "scripts/")) for p in changed)
     problems: list[str] = []
     if touches_code and not touches_tests:
@@ -35,9 +40,12 @@ def check(title: str, body: str, changed: list[str]) -> list[str]:
     return problems
 
 
-def changed_files(base: str) -> list[str]:
+def changed_files(base: str, diff_filter: str | None = None) -> list[str]:
+    args = ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z"]
+    if diff_filter:
+        args.append(f"--diff-filter={diff_filter}")
     out = subprocess.run(  # noqa: S603 - 参数固定
-        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "-z", f"{base}...HEAD"],  # noqa: S607
+        [*args, f"{base}...HEAD"],
         check=True,
         capture_output=True,
     ).stdout
@@ -49,7 +57,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--base", required=True)
     args = parser.parse_args(argv)
     problems = check(
-        os.environ.get("PR_TITLE", ""), os.environ.get("PR_BODY", ""), changed_files(args.base)
+        os.environ.get("PR_TITLE", ""),
+        os.environ.get("PR_BODY", ""),
+        changed_files(args.base),
+        changed_files(args.base, diff_filter="ACMR"),
     )
     for p in problems:
         print(p)

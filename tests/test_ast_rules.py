@@ -23,11 +23,25 @@ def _codes(path: str, src: str) -> list[str]:
         ("src/inkloop/core/writer.py", ["AST001"]),
         ("src/inkloop/cli.py", ["AST001"]),
         ("src/inkloop/adapters/gemini.py", []),
-        ("src/inkloop/config.py", []),
+        ("src/inkloop/config.py", ["AST001"]),  # config.py 只放行指定函数，模块级不行
     ],
 )
 def test_secret_value_only_in_adapters(path: str, expected: list[str]) -> None:
     assert _codes(path, "key.get_secret_value()\n") == expected
+
+
+@pytest.mark.parametrize(
+    ("func", "expected"),
+    [("_register_fields", []), ("_non_empty_secret", []), ("load_secrets", ["AST001"])],
+)
+def test_config_exemption_is_limited_to_named_functions(func: str, expected: list[str]) -> None:
+    src = f"def {func}(v):\n    return v.get_secret_value()\n"
+    assert _codes("src/inkloop/config.py", src) == expected
+
+
+def test_secret_method_alias_is_caught() -> None:
+    src = "reveal = key.get_secret_value\nreveal()\n"
+    assert _codes("src/inkloop/core/x.py", src) == ["AST001"]
 
 
 @pytest.mark.parametrize(
@@ -40,7 +54,13 @@ def test_secret_value_only_in_adapters(path: str, expected: list[str]) -> None:
         ("httpx.get(url)\n", ["AST002"]),
         ("httpx.Client()\n", ["AST002"]),
         ("httpx.AsyncClient(timeout=30)\n", []),
-        ("httpx.post(url, **opts)\n", []),  # **kwargs 无法静态判断，放行
+        ("httpx.post(url, **opts)\n", ["AST002"]),  # **kwargs 无法证明带了超时
+        ("urlopen(req, **{})\n", ["AST002"]),
+        ("urlopen(req, timeout=None)\n", ["AST002"]),  # None 等于不设超时
+        ("import httpx as hx\nhx.get(url)\n", ["AST002"]),  # 模块别名
+        ("from httpx import Client\nClient()\n", ["AST002"]),  # 直接导入
+        ("from httpx import get as fetch\nfetch(url, timeout=5)\n", []),
+        ("from urllib.request import urlopen as uo\nuo(req)\n", ["AST002"]),
         ("path.open('r')\n", []),  # 普通文件打开不受影响
     ],
 )

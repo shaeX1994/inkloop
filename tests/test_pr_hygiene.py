@@ -12,8 +12,11 @@ hyg = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(hyg)
 
 
-def _rules(title: str, changed: list[str], body: str = "") -> list[str]:
-    return [p.split()[0] for p in hyg.check(title, body, changed)]
+def _rules(
+    title: str, changed: list[str], body: str = "", deleted: tuple[str, ...] = ()
+) -> list[str]:
+    kept = [p for p in changed if p not in deleted]
+    return [p.split()[0] for p in hyg.check(title, body, changed, kept)]
 
 
 @pytest.mark.parametrize(
@@ -36,6 +39,16 @@ def test_rules(title: str, changed: list[str], expected: list[str]) -> None:
 def test_waiver_requires_reason() -> None:
     assert _rules("fix: x", ["src/a.py"], body="说明\nno-test: 只改了注释\n") == []
     assert _rules("fix: x", ["src/a.py"], body="no-test:\n") == ["HYG001", "HYG002"]
+
+
+def test_waiver_reason_must_be_on_same_line() -> None:
+    body = "no-test:\n\n## 测试\n"  # 下一节标题不能被当成理由
+    assert _rules("fix: x", ["src/a.py"], body=body) == ["HYG001", "HYG002"]
+
+
+def test_deleting_tests_does_not_count() -> None:
+    changed = ["src/inkloop/a.py", "tests/test_a.py"]
+    assert _rules("fix: x", changed, deleted=("tests/test_a.py",)) == ["HYG001", "HYG002"]
 
 
 def _git(repo: Path, *args: str) -> None:

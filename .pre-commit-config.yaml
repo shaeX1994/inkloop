@@ -30,6 +30,7 @@ repos:
         entry: python scripts/check_ast_rules.py
         language: system
         types: [python]
+        files: ^(src|scripts)/  # 与 CI 扫描范围一致
       - id: mypy
         name: mypy
         entry: uv run mypy
