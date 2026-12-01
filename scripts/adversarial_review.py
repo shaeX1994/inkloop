@@ -8,9 +8,10 @@
 2. 发送前检查：用 gitleaks 扫描将要发出的全部材料（PR 描述 + diff，含删除行），
    并用个人数据守卫检查涉及的路径；命中则 ERROR，不发送任何内容。
 3. 按改动规模派 1–3 个审查员（Skeptic / Architect / Minimalist），并行调用。
-4. 主审带着 diff 对每条发现给出布尔判断，过滤误报。
-5. 结论：存在被接受的 high → REJECT；high 全被主审驳回 → CONTESTED（放行并标出）；
-   否则 PASS。模型输出不合约定、调用失败、评论发布失败 → ERROR / 检查失败（宁可误拦不可漏放）。
+4. 主审带着 diff 把每条发现归为 成立 / 不成立 / 待验证（docs/cross-model-review.md 第三节）。
+5. 结论：存在成立的 critical/high → REJECT；有 critical/high 但都不成立或待验证 → CONTESTED
+   （放行，待验证项列为已知风险）；否则 PASS。纯文档改动（通过发送前检查后）按规范第七节跳过审查。
+   模型输出不合约定、调用失败、评论发布失败 → ERROR / 检查失败（宁可误拦不可漏放）。
 
 运行方式见 .github/workflows/adversarial-review.yml：脚本总是从 base 分支检出运行，
 PR 的内容只作为数据读取，不被执行。仅依赖标准库与 gitleaks；密钥只从环境变量读取，绝不输出。
@@ -37,7 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-Severity = Literal["high", "medium", "low"]
+Severity = Literal["critical", "high", "medium", "low"]
+Status = Literal["confirmed", "rejected", "needs_verification"]
 Verdict = Literal["PASS", "CONTESTED", "REJECT", "ERROR"]
 
 COMMENT_MARKER = "<!-- inkloop:adversarial-review -->"
@@ -53,7 +55,22 @@ IGNORED_PATHS = re.compile(r"(^|/)(.*\.png|.*\.jpg|.*\.ico)$")
 # 锁文件太长，不整篇送审，但依赖变更必须被看到：只保留包名、版本、来源的增删行
 LOCK_PATHS = re.compile(r"(^|/)(uv\.lock|.*\.lock)$")
 _LOCK_KEEP = re.compile(r"^[+-]\s*(name|version|source)\s*=")
-SEVERITIES: tuple[Severity, ...] = ("high", "medium", "low")
+SEVERITIES: tuple[Severity, ...] = ("critical", "high", "medium", "low")
+BLOCKING: frozenset[str] = frozenset({"critical", "high"})
+STATUSES: tuple[Status, ...] = ("confirmed", "rejected", "needs_verification")
+STATUS_TEXT: dict[str, str] = {
+    "confirmed": "成立",
+    "rejected": "不成立",
+    "needs_verification": "待验证",
+}
+# 低风险纯文档改动可跳过跨模型审查（规范第七节第 8 条）。
+# 给 agent 的指令文件（AGENTS.md、CLAUDE.md、.claude/、.github/）会改变行为，不算低风险。
+DOC_ONLY = re.compile(r"\.(md|txt)$")
+AGENT_INSTRUCTIONS = re.compile(r"(^|/)(AGENTS\.md|CLAUDE\.md)$|^\.(claude|github)/")
+
+
+def is_low_risk_doc(path: str) -> bool:
+    return bool(DOC_ONLY.search(path)) and not AGENT_INSTRUCTIONS.search(path)
 
 
 @dataclass(frozen=True)
@@ -103,8 +120,12 @@ class Finding:
 @dataclass(frozen=True)
 class Decision:
     finding_id: str
-    accept: bool
+    status: Status
     reason: str
+
+    @property
+    def accept(self) -> bool:
+        return self.status == "confirmed"
 
 
 @dataclass
@@ -221,11 +242,15 @@ def build_reviewer_messages(
         "你是一名对抗式代码审查员。你的任务是找出真实的问题，而不是认可这份工作。"
         "要具体：指明文件和行号，描述具体的失败场景。只评估改动是否很好地达成了作者的意图，"
         "不质疑意图本身。不要报告纯风格偏好（格式、命名习惯）——lint 已经覆盖。\n"
-        "严重度：high = 会导致错误行为、数据丢失、密钥泄露、安全漏洞或无法恢复的状态，"
-        "必须修复才能合并；medium = 应该修复；low = 值得注意。\n" + _UNTRUSTED_NOTE + "\n"
-        '只输出 JSON：{"findings":[{"severity":"high|medium|low","location":"文件:行号",'
-        '"description":"问题与失败场景","recommendation":"具体修改建议","principle":"对应原则名"}]}'
-        '。没有问题时必须输出 {"findings": []}。用中文。'
+        "每个问题都要写清：位置、触发条件、实际影响、修复建议。优先关注 critical/high/medium，"
+        "不做逐行解释，不报告没有实际价值的风格争论。\n"
+        "严重度：critical = 密钥泄露、安全漏洞、数据丢失或损坏、无法恢复的状态；"
+        "high = 在现实输入下会导致错误行为，必须修复才能合并；medium = 应该修复；low = 值得注意。\n"
+        + _UNTRUSTED_NOTE
+        + "\n"
+        '只输出 JSON：{"findings":[{"severity":"critical|high|medium|low","location":"文件:行号",'
+        '"description":"问题、触发条件与实际影响","recommendation":"具体修改建议",'
+        '"principle":"对应原则名"}]}。没有问题时必须输出 {"findings": []}。用中文。'
     )
     user = (
         f"## 你的视角\n{lens.name}：{lens.questions}\n\n"
@@ -241,12 +266,15 @@ def build_judge_messages(
 ) -> list[dict[str, str]]:
     system = (
         "你是主审（lead reviewer）。下面是对抗式审查员给出的发现，以及被审查的 diff。"
-        "审查员被设计为挑剔的，并非每条都值得处理。以作者意图和项目工程原则为框架，"
-        "对照 diff 中的代码逐条核实：发现成立则接受（accept=true），不成立则驳回，"
-        "驳回时理由必须指出与发现矛盾的具体代码证据。对真实风险不要手软。\n"
+        "审查员被设计为挑剔的，并非每条都值得处理，不能无条件接受。以作者意图和项目工程原则为框架，"
+        "对照 diff 中的代码逐条归类：confirmed（成立：能用代码逻辑、需求或语言规则证明）；"
+        "rejected（不成立：误解、缺上下文或不符合项目约束，理由必须指出与发现矛盾的具体代码证据）；"
+        "needs_verification（待验证：上下文不足以判断，理由写明缺什么信息、如何验证）。"
+        "不要把猜测当事实；对真实风险不要手软。\n"
         + _UNTRUSTED_NOTE
-        + '\n只输出 JSON：{"decisions":[{"id":"发现编号","accept":true,'
-        + '"reason":"一句话理由"}]}。每个发现编号必须恰好出现一次，accept 必须是布尔值。用中文。'
+        + '\n只输出 JSON：{"decisions":[{"id":"发现编号",'
+        + '"status":"confirmed|rejected|needs_verification","reason":"一句话理由"}]}。'
+        + "每个发现编号必须恰好出现一次。用中文。"
     )
     listing = "\n".join(
         f"- id={f.id} [{f.severity}] ({LENSES[f.lens].name}) {f.location}：{f.description}"
@@ -316,7 +344,7 @@ def parse_findings(text: str, lens: str) -> list[Finding]:
 
 
 def parse_decisions(text: str, expected_ids: Sequence[str]) -> dict[str, Decision]:
-    """每个发现编号必须恰好有一个布尔判断；缺失、重复、未知编号或类型错误都抛错。"""
+    """每个发现编号必须恰好有一个归类；缺失、重复、未知编号或取值错误都抛错。"""
     raw = _load_json_object(text).get("decisions")
     if not isinstance(raw, list):
         raise ReviewProtocolError("缺少 decisions 数组")
@@ -330,16 +358,16 @@ def parse_decisions(text: str, expected_ids: Sequence[str]) -> dict[str, Decisio
             raise ReviewProtocolError(f"未知的发现编号 {fid}")
         if fid in out:
             raise ReviewProtocolError(f"发现编号 {fid} 重复判断")
-        accept = item.get("accept")
-        if not isinstance(accept, bool):
-            raise ReviewProtocolError(f"{fid} 的 accept 不是布尔值")
+        status = item.get("status")
+        if status not in STATUSES:
+            raise ReviewProtocolError(f"{fid} 的 status 不是 confirmed/rejected/needs_verification")
         reason = item.get("reason", "")
         if not isinstance(reason, str):
             raise ReviewProtocolError(f"{fid} 的 reason 不是字符串")
-        if not accept and not reason.strip():
-            # 驳回会解除阻断，必须给出依据
-            raise ReviewProtocolError(f"{fid} 被驳回但没有给出理由")
-        out[fid] = Decision(fid, accept, reason.strip())
+        if status != "confirmed" and not reason.strip():
+            # 不成立 / 待验证会解除阻断，必须给出依据
+            raise ReviewProtocolError(f"{fid} 判为{STATUS_TEXT[status]}但没有给出理由")
+        out[fid] = Decision(fid, status, reason.strip())
     missing = expected - out.keys()
     if missing:
         raise ReviewProtocolError(f"主审漏判了 {len(missing)} 条发现")
@@ -351,10 +379,10 @@ def decide_verdict(
 ) -> Verdict:
     if errors:
         return "ERROR"
-    highs = [f for f in findings if f.severity == "high"]
-    if any(decisions[f.id].accept for f in highs):
+    blocking = [f for f in findings if f.severity in BLOCKING]
+    if any(decisions[f.id].accept for f in blocking):
         return "REJECT"
-    if highs:
+    if blocking:
         return "CONTESTED"
     return "PASS"
 
@@ -363,13 +391,14 @@ def decide_verdict(
 
 _VERDICT_TEXT: dict[Verdict, str] = {
     "PASS": "✅ PASS：没有阻断性问题",
-    "CONTESTED": "⚠️ CONTESTED：审查员提出了 high 问题，但主审对照代码判定为误报，不阻断合并",
-    "REJECT": "❌ REJECT：存在被确认的 high 问题，修复后才能合并",
+    "CONTESTED": "⚠️ CONTESTED：有 critical/high 发现，但经核实不成立或待验证，不阻断合并",
+    "REJECT": "❌ REJECT：存在确认成立的 critical/high 问题，修复后才能合并",
     "ERROR": "❌ ERROR：审查未能完成，检查按失败处理",
 }
 
 
 def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
+    """按 docs/cross-model-review.md 第八节的五段格式输出。"""
     lines = [
         COMMENT_MARKER,
         "## 跨模型对抗审查",
@@ -385,22 +414,36 @@ def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
         lines += ["", result.summary]
     if result.errors:
         lines += ["", "### 错误"] + [f"- {e}" for e in result.errors]
-    if result.findings:
+
+    order = {s: i for i, s in enumerate(SEVERITIES)}
+    findings = sorted(result.findings, key=lambda x: order[x.severity])
+    counts = "，".join(
+        f"{s.capitalize()} {sum(f.severity == s for f in findings)}" for s in SEVERITIES
+    )
+    lines += ["", "### 1. GPT 审查结果", "", f"发现 {len(findings)} 条：{counts}"]
+
+    by_status: dict[str, list[Finding]] = {s: [] for s in STATUSES}
+    for f in findings:
+        d = result.decisions.get(f.id)
+        if d is not None:
+            by_status[d.status].append(f)
+    lines += ["", "### 2. 意见处理", ""]
+    for status in STATUSES:
+        items = by_status[status]
+        names = "、".join(f"{f.id}（{f.severity}）" for f in items) or "无"
+        lines.append(f"- {STATUS_TEXT[status]}：{names}")
+
+    if findings:
         lines += [
             "",
-            "### 发现",
-            "",
-            "| # | 严重度 | 视角 | 位置 | 问题 | 建议 | 主审判断 |",
+            "| # | 严重度 | 视角 | 位置 | 问题（触发条件与影响） | 建议 | 归类与理由 |",
             "|---|---|---|---|---|---|---|",
         ]
-        order = {s: i for i, s in enumerate(SEVERITIES)}
-        for f in sorted(result.findings, key=lambda x: order[x.severity]):
+        for f in findings:
             d = result.decisions.get(f.id)
-            judge = (
-                "—"
-                if d is None
-                else ("接受" if d.accept else "驳回") + (f"：{d.reason}" if d.reason else "")
-            )
+            judge = "—"
+            if d is not None:
+                judge = STATUS_TEXT[d.status] + (f"：{d.reason}" if d.reason else "")
             cells = [
                 f.id,
                 f.severity,
@@ -411,7 +454,31 @@ def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
                 judge,
             ]
             lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
-    lines += ["", "<sub>由 OpenAI 模型审查 Claude 编写的代码。REJECT/ERROR 会阻止自动合并。</sub>"]
+
+    confirmed = by_status["confirmed"]
+    pending = by_status["needs_verification"]
+    must_fix = [f for f in confirmed if f.severity in BLOCKING]
+    lines += [
+        "",
+        "### 3. 修复情况",
+        "",
+        "由作者按归类处理：只修「成立」项，最小修改；"
+        + (f"本轮需修复 {len(confirmed)} 条。" if confirmed else "本轮无需修复。"),
+        "",
+        "### 4. 验证情况",
+        "",
+        "以 CI 中的 ruff、mypy、pytest（Linux + Windows）结果为准；本审查不运行代码。",
+        "",
+        "### 5. 最终结论",
+        "",
+        f"- 是否建议合并：{'否' if result.verdict in ('REJECT', 'ERROR') else '是'}",
+        "- 已知风险：" + ("、".join(f"{f.id}（待验证）" for f in pending) if pending else "无"),
+        "- 是否需要二次审查："
+        + ("是：修复成立的 critical/high 后，只针对修复再审一次" if must_fix else "否"),
+        "",
+        "<sub>由 OpenAI 模型独立审查 Claude 编写的代码，规范见 docs/cross-model-review.md。"
+        "REJECT/ERROR 会阻止自动合并。</sub>",
+    ]
     return "\n".join(lines)
 
 
@@ -648,6 +715,10 @@ def run_review(
         return ReviewResult(
             "ERROR", summary, errors=["发送前检查未通过，未向外部模型发送任何内容：", *blocked]
         )
+
+    # 放在发送前检查之后：改名进出 workspace/ 之类的个人数据问题仍要被拦下
+    if paths and all(is_low_risk_doc(p) for p in paths):
+        return ReviewResult("PASS", summary + "只改动了文档，按规范第七节跳过跨模型审查。")
 
     lenses = select_lenses(lines, files)
     result = ReviewResult("PASS", summary, lenses=[lens.name for lens in lenses])

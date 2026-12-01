@@ -102,14 +102,14 @@ def test_malformed_findings_raise(text: str) -> None:
 @pytest.mark.parametrize(
     "decisions",
     [
-        [{"id": "S1", "accept": "false"}],  # 字符串不是布尔
-        [{"id": "S1", "accept": None}],
-        [{"id": "S1", "accept": True}, {"id": "S1", "accept": False}],  # 重复
-        [{"id": "S1", "accept": True}, {"id": "X9", "accept": True}],  # 未知编号
+        [{"id": "S1", "status": "maybe"}],  # 取值不在三类之内
+        [{"id": "S1", "accept": True}],  # 旧格式不再接受
+        [{"id": "S1", "status": "confirmed"}, {"id": "S1", "status": "rejected"}],  # 重复
+        [{"id": "S1", "status": "confirmed"}, {"id": "X9", "status": "confirmed"}],  # 未知编号
         [],  # 漏判
-        [{"id": "S1", "accept": False}],  # 驳回没有理由
-        [{"id": "S1", "accept": False, "reason": "   "}],
-        [{"id": "S1", "accept": True, "reason": 1}],  # 理由类型错误
+        [{"id": "S1", "status": "rejected"}],  # 不成立没有理由
+        [{"id": "S1", "status": "needs_verification", "reason": "   "}],  # 待验证没有理由
+        [{"id": "S1", "status": "confirmed", "reason": 1}],  # 理由类型错误
     ],
 )
 def test_malformed_decisions_raise(decisions: list[object]) -> None:
@@ -123,12 +123,52 @@ def _finding(fid: str, sev: str) -> object:
 
 def test_verdicts() -> None:
     high, low = _finding("S1", "high"), _finding("S2", "low")
-    accept = {"S1": ar.Decision("S1", True, ""), "S2": ar.Decision("S2", True, "")}
-    reject = {"S1": ar.Decision("S1", False, "误报"), "S2": ar.Decision("S2", True, "")}
+    accept = {"S1": ar.Decision("S1", "confirmed", ""), "S2": ar.Decision("S2", "confirmed", "")}
+    reject = {"S1": ar.Decision("S1", "rejected", "误报"), "S2": accept["S2"]}
+    pending = {"S1": ar.Decision("S1", "needs_verification", "缺调用方"), "S2": accept["S2"]}
     assert ar.decide_verdict([low], {"S2": accept["S2"]}, []) == "PASS"
     assert ar.decide_verdict([high, low], accept, []) == "REJECT"
     assert ar.decide_verdict([high, low], reject, []) == "CONTESTED"
+    assert ar.decide_verdict([high, low], pending, []) == "CONTESTED"
     assert ar.decide_verdict([], {}, ["boom"]) == "ERROR"
+
+
+def test_confirmed_critical_rejects_and_medium_never_blocks() -> None:
+    crit, med = _finding("S1", "critical"), _finding("S2", "medium")
+    ok = {"S1": ar.Decision("S1", "confirmed", ""), "S2": ar.Decision("S2", "confirmed", "")}
+    assert ar.decide_verdict([crit, med], ok, []) == "REJECT"
+    assert ar.decide_verdict([med], {"S2": ok["S2"]}, []) == "PASS"
+
+
+def test_comment_uses_five_section_format() -> None:
+    f = ar.Finding("S1", "skeptic", "high", "a.py:1", "问题", "建议")
+    d = {"S1": ar.Decision("S1", "needs_verification", "缺少调用方上下文")}
+    body = ar.render_comment(ar.ReviewResult("CONTESTED", "", [f], d), "m")
+    for heading in ("1. GPT 审查结果", "2. 意见处理", "3. 修复情况", "4. 验证情况", "5. 最终结论"):
+        assert heading in body
+    assert "High 1" in body
+    assert "S1（待验证）" in body
+
+
+def test_doc_only_change_skips_review() -> None:
+    def no_chat(_: list[dict[str, str]]) -> str:
+        raise AssertionError("纯文档改动不应调用模型")
+
+    result = ar.run_review(
+        "意图",
+        "原则",
+        _file_diff("docs/x.md", 3),
+        no_chat,
+        scan=_ok_scan,
+        personal_check=_no_personal,
+    )
+    assert result.verdict == "PASS"
+    assert "跳过" in result.summary
+
+
+@pytest.mark.parametrize("path", ["AGENTS.md", ".claude/skills/a/SKILL.md", ".github/x.md", "a.py"])
+def test_agent_instructions_are_not_low_risk(path: str) -> None:
+    assert not ar.is_low_risk_doc(path)
 
 
 def test_run_review_end_to_end_with_fake_model() -> None:
@@ -139,7 +179,9 @@ def test_run_review_end_to_end_with_fake_model() -> None:
         calls.append(system[:6])
         if "主审" in system:
             assert "被审查的 diff" in messages[1]["content"]  # 主审能看到代码
-            return json.dumps({"decisions": [{"id": "S1", "accept": True, "reason": "真实问题"}]})
+            return json.dumps(
+                {"decisions": [{"id": "S1", "status": "confirmed", "reason": "真实问题"}]}
+            )
         return json.dumps(
             {
                 "findings": [
@@ -402,7 +444,7 @@ def test_unparseable_path_blocks_sending() -> None:
 def test_principle_shown_in_comment() -> None:
     f = ar.Finding("S1", "skeptic", "high", "a.py:1", "问题", "建议", "make-operations-idempotent")
     result = ar.ReviewResult(
-        "REJECT", "", findings=[f], decisions={"S1": ar.Decision("S1", True, "")}
+        "REJECT", "", findings=[f], decisions={"S1": ar.Decision("S1", "confirmed", "")}
     )
     assert "原则：make-operations-idempotent" in ar.render_comment(result, "m")
 
@@ -585,7 +627,9 @@ def test_body_lines_are_not_parsed_as_file_headers() -> None:
 
 def test_rejection_with_reason_is_accepted() -> None:
     d = ar.parse_decisions(
-        json.dumps({"decisions": [{"id": "S1", "accept": False, "reason": "第 3 行已有校验"}]}),
+        json.dumps(
+            {"decisions": [{"id": "S1", "status": "rejected", "reason": "第 3 行已有校验"}]}
+        ),
         ["S1"],
     )
     assert d["S1"].accept is False
