@@ -349,7 +349,10 @@ def test_lockfile_changes_are_summarized_not_dropped() -> None:
 
 
 def test_unparseable_path_blocks_sending() -> None:
-    diff = 'diff --git "a/odd\\tpath" "b/odd\\tpath"\n--- "a/odd\\tpath"\n+++ "b/odd\\tpath"\n@@ -0,0 +1 @@\n+x\n'
+    diff = (
+        'diff --git "a/odd\\tpath" "b/odd\\tpath"\n'
+        '--- "a/odd\\tpath"\n+++ "b/odd\\tpath"\n@@ -0,0 +1 @@\n+x\n'
+    )
     result = ar.run_review("i", "p", diff, _never_chat, _ok_scan, _no_personal)
     assert result.verdict == "ERROR"
     assert any("无法解析" in e for e in result.errors)
