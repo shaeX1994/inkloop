@@ -1,0 +1,25 @@
+# ---- 个人数据与密钥：永不提交 ----
+workspace/
+secrets.toml
+.env
+*.db
+*.sqlite
+*.sqlite3
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---- 编辑器 ----
+.vscode/
+.idea/
+.DS_Store
