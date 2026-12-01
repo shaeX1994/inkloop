@@ -8,7 +8,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from inkloop.llm import Judge, LLMError, Writer
+from inkloop.ports import Judge, LLMError, Writer
 
 log = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ def write_and_refine(
     for rnd in range(max_rounds + 1):
         try:
             fb = judge.judge(JUDGE_SYSTEM, article.to_text())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 评审失败不阻塞出稿：保留当前稿并记入历史
             log.warning("评审失败，保留当前稿：%s", e)
             history.append({"round": rnd, "error": str(e)})
             break
@@ -240,8 +240,8 @@ def _inline(text: str) -> str:
 
 def render_html(article: Article) -> str:
     out: list[str] = []
-    for block in re.split(r"\n\s*\n", article.body.strip()):
-        block = block.strip()
+    for raw in re.split(r"\n\s*\n", article.body.strip()):
+        block = raw.strip()
         if not block:
             continue
         if block.startswith("#"):

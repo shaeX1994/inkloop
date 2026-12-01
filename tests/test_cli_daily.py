@@ -1,0 +1,168 @@
+"""inkloop daily / wechat-check 命令：用临时密钥文件与工作区，外部调用全部替换。"""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from inkloop import cli
+from inkloop.adapters import llm
+from inkloop.adapters.http import HttpError
+from inkloop.core.cover import make_cover
+from inkloop.core.daily import DailyResult
+from inkloop.ports import LLMError
+from inkloop.redaction import clear_registered_secrets
+
+
+@pytest.fixture(autouse=True)
+def workspace_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    clear_registered_secrets()
+    secrets = tmp_path / "home" / "secrets.toml"
+    secrets.parent.mkdir()
+    secrets.touch(mode=0o600)
+    secrets.write_text(
+        '[gemini]\napi_key = "g-key"\n[openai]\napi_key = "o-key"\n'
+        '[wechat]\napp_id = "wx1"\napp_secret = "w-secret"\n',
+        encoding="utf-8",
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "settings.toml").write_text('[gemini]\nwriter_model = "gemini-x"\n', encoding="utf-8")
+    monkeypatch.setenv("INKLOOP_SECRETS_FILE", str(secrets))
+    monkeypatch.setenv("INKLOOP_WORKSPACE", str(ws))
+    return ws
+
+
+def test_daily_wires_clients_and_maps_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_run(ws: Path, **kw: Any) -> DailyResult:
+        seen.update(kw)
+        return DailyResult("done", "ok")
+
+    monkeypatch.setattr(cli, "run_daily", fake_run)
+    assert cli.main(["daily"]) == 0
+    assert seen["max_rounds"] == 2  # 每日任务封顶 2 轮自评改写
+    assert seen["publisher"] is not None
+
+
+@pytest.mark.parametrize(("status", "rc"), [("failed", 2), ("already_done", 0)])
+def test_daily_exit_codes(monkeypatch: pytest.MonkeyPatch, status: str, rc: int) -> None:
+    monkeypatch.setattr(cli, "run_daily", lambda *a, **k: DailyResult(status, "m"))
+    assert cli.main(["daily"]) == rc
+
+
+def test_daily_crash_returns_1(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_: Any, **__: Any) -> DailyResult:
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(cli, "run_daily", boom)
+    assert cli.main(["daily"]) == 1
+
+
+def test_daily_requires_openai_section() -> None:
+    p = Path(cli.secrets_path())
+    p.write_text('[gemini]\napi_key = "g-key"\n', encoding="utf-8")
+    assert cli.main(["daily"]) == 1
+
+
+def test_daily_bad_settings_returns_1(workspace_dir: Path) -> None:
+    (workspace_dir / "settings.toml").write_text("[gemini]\n", encoding="utf-8")
+    assert cli.main(["daily"]) == 1
+
+
+def test_wechat_check(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(cli.WeChatClient, "draft_count", lambda self: 3)
+    assert cli.main(["wechat-check"]) == 0
+    assert "草稿箱现有 3 篇" in capsys.readouterr().out
+
+
+def test_wechat_check_reports_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(self: object) -> int:
+        raise HttpError("连接 api.weixin.qq.com 失败")
+
+    monkeypatch.setattr(cli.WeChatClient, "draft_count", fail)
+    assert cli.main(["wechat-check"]) == 1
+    out = capsys.readouterr().out
+    assert "[x]" in out
+    assert "w-secret" not in out
+
+
+def test_wechat_check_without_section(monkeypatch: pytest.MonkeyPatch) -> None:
+    Path(cli.secrets_path()).write_text('[gemini]\napi_key = "g-key"\n', encoding="utf-8")
+    assert cli.main(["wechat-check"]) == 1
+
+
+# ---------------------------------------------------------------- Gemini 兜底
+
+
+def _ok(text: str) -> dict[str, Any]:
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+
+
+def test_gemini_drops_grounding_on_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    payloads: list[dict[str, Any]] = []
+
+    def fake(url: str, payload: dict[str, Any] | None = None, **_: Any) -> dict[str, Any]:
+        payloads.append(json.loads(json.dumps(payload)))
+        if len(payloads) == 1:
+            raise HttpError("bad", 400, "tools not supported")
+        return _ok("正文")
+
+    monkeypatch.setattr(llm, "request_json", fake)
+    w = llm.GeminiWriter(llm.SecretStr("k"), "m")
+    assert w.generate("p") == "正文"
+    assert "tools" in payloads[0]
+    assert "tools" not in payloads[1]
+
+
+def test_gemini_falls_back_to_available_pro_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake(url: str, payload: dict[str, Any] | None = None, **_: Any) -> dict[str, Any]:
+        calls.append(url)
+        if url.endswith("pageSize=200"):
+            models = [
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+                {"name": "models/gemini-3-pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/embed", "supportedGenerationMethods": ["embedContent"]},
+            ]
+            return {"models": models}
+        if "/old-model:" in url:
+            raise HttpError("nf", 404)
+        return _ok("正文")
+
+    monkeypatch.setattr(llm, "request_json", fake)
+    w = llm.GeminiWriter(llm.SecretStr("k"), "old-model")
+    assert w.generate("p") == "正文"
+    assert w.model == "gemini-3-pro"
+
+
+def test_gemini_empty_answer_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(llm, "request_json", lambda *a, **k: {"candidates": []})
+    with pytest.raises(LLMError):
+        llm.GeminiWriter(llm.SecretStr("k"), "m").generate("p")
+
+
+def test_openai_judge_parses_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    resp = {"choices": [{"message": {"content": '{"scores": {"hook": 4}}'}}]}
+    monkeypatch.setattr(llm, "request_json", lambda *a, **k: resp)
+    assert llm.OpenAIJudge(llm.SecretStr("k"), "m").judge("s", "u") == {"scores": {"hook": 4}}
+
+
+def test_openai_judge_rejects_non_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    resp = {"choices": [{"message": {"content": "not json"}}]}
+    monkeypatch.setattr(llm, "request_json", lambda *a, **k: resp)
+    with pytest.raises(LLMError):
+        llm.OpenAIJudge(llm.SecretStr("k"), "m").judge("s", "u")
+
+
+def test_cover_shrinks_long_phrase(tmp_path: Path) -> None:
+    out = make_cover("一个非常非常非常非常非常长的封面短语", "芒市", tmp_path / "c.jpg")
+    assert out.stat().st_size > 0

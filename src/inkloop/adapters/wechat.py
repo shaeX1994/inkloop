@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 import urllib.request
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from pydantic import SecretStr
 
-from inkloop.http import build_opener, post_multipart, request_json
+from inkloop.adapters.http import build_opener, post_multipart, request_json
 
 log = logging.getLogger(__name__)
 
@@ -31,11 +31,6 @@ class WeChatError(RuntimeError):
             f"微信 {api} 失败：errcode={errcode} {errmsg}" + (f"。{hint}" if hint else "")
         )
         self.errcode = errcode
-
-
-class Publisher(Protocol):
-    def upload_image(self, path: Path) -> str: ...
-    def add_draft(self, article: dict[str, Any]) -> str: ...
 
 
 def _check(resp: dict[str, Any], api: str) -> dict[str, Any]:

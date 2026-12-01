@@ -14,6 +14,7 @@ SIZE = (900, 383)
 BG = (243, 237, 226)
 INK = (43, 38, 33)
 ACCENT = (163, 62, 45)
+TITLE_SIZE, TITLE_MIN_SIZE, TITLE_STEP = 96, 40, 4
 
 SONGTI_CANDIDATES = [
     # Windows
@@ -49,10 +50,10 @@ def make_cover(phrase: str, place: str, out: Path, font_path: Path | None = None
     draw = ImageDraw.Draw(img)
 
     # 主短语：按宽度自适应字号
-    size = 96
+    size = TITLE_SIZE
     big = _font(font_path, size)
-    while size > 40 and draw.textlength(phrase, font=big) > SIZE[0] * 0.8:
-        size -= 4
+    while size > TITLE_MIN_SIZE and draw.textlength(phrase, font=big) > SIZE[0] * 0.8:
+        size -= TITLE_STEP
         big = _font(font_path, size)
     w = draw.textlength(phrase, font=big)
     y = SIZE[1] * 0.36

@@ -7,6 +7,8 @@ import logging
 import sys
 
 from inkloop import __version__
+from inkloop.adapters.llm import GeminiWriter, OpenAIJudge
+from inkloop.adapters.wechat import WeChatClient
 from inkloop.config import (
     ConfigError,
     Secrets,
@@ -16,10 +18,8 @@ from inkloop.config import (
     secrets_path,
     workspace_path,
 )
-from inkloop.daily import run_daily
-from inkloop.llm import GeminiWriter, OpenAIJudge
+from inkloop.core.daily import run_daily
 from inkloop.redaction import redact, setup_logging
-from inkloop.wechat import WeChatClient
 
 log = logging.getLogger("inkloop")
 
@@ -77,7 +77,7 @@ def cmd_wechat_check(_: argparse.Namespace) -> int:
             _out("[x] secrets.toml 里没有 [wechat]")
             return 1
         _out(f"[ok] 公众号接口可用，草稿箱现有 {client.draft_count()} 篇")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 自检命令：任何失败都转成可读提示，不抛栈
         _out(f"[x] {e}")
         return 1
     return 0
@@ -88,7 +88,7 @@ def cmd_daily(_: argparse.Namespace) -> int:
     try:
         settings, secrets = load_settings(), load_secrets()
     except ConfigError as e:
-        log.error("%s", e)
+        log.error("%s", e)  # noqa: TRY400 - ConfigError 已是可读提示，堆栈无用且可能更长
         return 1
     if secrets.gemini is None or secrets.openai is None:
         log.error("secrets.toml 需要 [gemini] 和 [openai] 两段")

@@ -15,10 +15,9 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from inkloop.article import Article, render_html, write_and_refine
-from inkloop.cover import make_cover
-from inkloop.llm import Judge, Writer
-from inkloop.wechat import Publisher
+from inkloop.core.article import Article, render_html, write_and_refine
+from inkloop.core.cover import make_cover
+from inkloop.ports import Judge, Publisher, Writer
 
 log = logging.getLogger(__name__)
 
@@ -165,7 +164,7 @@ def run_daily(
                 "only_fans_can_comment": 0,
             }
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 任何失败都要落地本地产物与错误，等下次重跑或人工粘贴
         state.set("last_error", str(e))
         return DailyResult("failed", f"存草稿失败：{e}。文章与封面在 {state.dir}", state.dir)
     state.set("draft_media_id", media_id)

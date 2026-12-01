@@ -2,10 +2,12 @@ import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from inkloop.article import (
+from inkloop.adapters.wechat import WeChatError, _check
+from inkloop.core.article import (
     ArticleError,
     average_score,
     count_chars,
@@ -13,8 +15,7 @@ from inkloop.article import (
     render_html,
     write_and_refine,
 )
-from inkloop.daily import next_topic, run_daily
-from inkloop.wechat import WeChatError, _check
+from inkloop.core.daily import next_topic, run_daily
 
 BODY = "\n\n".join(["## 一碗撒撇", "我在芒市的早市上吃到撒撇。" * 80, "这是推测。" * 30])
 RAW = f"""【标题】芒市人为什么爱吃苦？
@@ -73,7 +74,7 @@ def _ws(tmp_path: Path) -> Path:
     return tmp_path
 
 
-NOW = datetime(2026, 12, 2, 3, 0)
+NOW = datetime(2026, 12, 2, 3, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
 
 
 def test_parse_article() -> None:
@@ -93,7 +94,8 @@ def test_render_escapes_html() -> None:
     a = parse_article(RAW.replace("这是推测。", "<script>x</script>"))
     out = render_html(a)
     assert "<script>" not in out
-    assert "<h3" in out and "参考来源" in out
+    assert "<h3" in out
+    assert "参考来源" in out
 
 
 def test_average_score_ignores_bad_values() -> None:
@@ -110,12 +112,14 @@ def test_refine_stops_when_passing() -> None:
 def test_refine_stops_when_no_gain_and_keeps_best() -> None:
     w, j = FakeWriter(), FakeJudge([3.0, 3.1])
     d = write_and_refine(w, j, "芒市", "", max_rounds=2, min_gain=0.2)
-    assert j.calls == 2 and d.score == 3.1
+    assert j.calls == 2
+    assert d.score == 3.1
 
 
 def test_next_topic_skips_done(tmp_path: Path) -> None:
     t = next_topic(_ws(tmp_path) / "topics.md")
-    assert t is not None and t.place == "芒市"
+    assert t is not None
+    assert t.place == "芒市"
 
 
 def test_daily_end_to_end_and_idempotent(tmp_path: Path) -> None:
@@ -126,20 +130,25 @@ def test_daily_end_to_end_and_idempotent(tmp_path: Path) -> None:
     assert (ws / "out/2026-12-02/cover.jpg").is_file()
     assert "- [x] 芒市" in (ws / "topics.md").read_text(encoding="utf-8")
     again = run_daily(ws, writer=FakeWriter(), judge=FakeJudge([4.5]), publisher=pub, now=NOW)
-    assert again.status == "already_done" and len(pub.drafts) == 1
+    assert again.status == "already_done"
+    assert len(pub.drafts) == 1
 
 
 def test_daily_resumes_without_rewriting_after_publish_failure(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     w = FakeWriter()
     r = run_daily(ws, writer=w, judge=FakeJudge([4.5]), publisher=FakePublisher(fail=True), now=NOW)
-    assert r.status == "failed" and "48001" in r.message
+    assert r.status == "failed"
+    assert "48001" in r.message
     state = json.loads((ws / "out/2026-12-02/state.json").read_text(encoding="utf-8"))
-    assert state["article"] and state["thumb_media_id"] == "thumb-1"
+    assert state["article"]
+    assert state["thumb_media_id"] == "thumb-1"
     assert (ws / "out/2026-12-02/article.html").is_file()
     pub = FakePublisher()
     r2 = run_daily(ws, writer=w, judge=FakeJudge([4.5]), publisher=pub, now=NOW)
-    assert r2.status == "done" and w.calls == 1 and pub.uploads == 0
+    assert r2.status == "done"
+    assert w.calls == 1
+    assert pub.uploads == 0
 
 
 def test_daily_no_topic(tmp_path: Path) -> None:
@@ -151,3 +160,14 @@ def test_wechat_error_hint() -> None:
     with pytest.raises(WeChatError, match="白名单"):
         _check({"errcode": 40164, "errmsg": "invalid ip"}, "stable_token")
     assert _check({"errcode": 0, "media_id": "m"}, "x")["media_id"] == "m"
+
+
+class BrokenJudge:
+    def judge(self, system: str, user: str) -> dict[str, Any]:
+        raise RuntimeError("评审服务不可用")
+
+
+def test_refine_keeps_draft_when_judge_fails() -> None:
+    d = write_and_refine(FakeWriter(), BrokenJudge(), "芒市", "", max_rounds=2)
+    assert d.score == 0.0
+    assert "error" in d.history[0]

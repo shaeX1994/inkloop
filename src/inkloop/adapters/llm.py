@@ -4,28 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Protocol
+from typing import Any
 
 from pydantic import SecretStr
 
-from inkloop.http import HttpError, request_json
+from inkloop.adapters.http import HttpError, request_json
+from inkloop.ports import LLMError
 
 log = logging.getLogger(__name__)
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 OPENAI_BASE = "https://api.openai.com/v1"
-
-
-class LLMError(RuntimeError):
-    pass
-
-
-class Writer(Protocol):
-    def generate(self, prompt: str) -> str: ...
-
-
-class Judge(Protocol):
-    def judge(self, system: str, user: str) -> dict[str, Any]: ...
+HTTP_BAD_REQUEST, HTTP_NOT_FOUND = 400, 404
 
 
 def _base(url: SecretStr | None, default: str) -> str:
@@ -69,11 +59,11 @@ class GeminiWriter:
         try:
             data = self._call(prompt)
         except HttpError as e:
-            if e.status == 400 and self._grounding:
+            if e.status == HTTP_BAD_REQUEST and self._grounding:
                 log.warning("Gemini 不接受联网检索参数，改为不联网重试：%s", e.body[:120])
                 self._grounding = False
                 data = self._call(prompt)
-            elif e.status == 404:
+            elif e.status == HTTP_NOT_FOUND:
                 fallback = self._pick_fallback_model()
                 if not fallback or fallback == self.model:
                     raise LLMError(f"Gemini 模型 {self.model} 不可用，也没找到替代模型") from None
@@ -88,9 +78,9 @@ class GeminiWriter:
             parts = data["candidates"][0]["content"]["parts"]
             text = "".join(str(p.get("text", "")) for p in parts)
         except (KeyError, IndexError, TypeError):
-            reason = data.get("promptFeedback") or data.get("candidates", [{}])[0].get(
-                "finishReason"
-            )
+            # candidates 可能是空列表（被安全策略拦截时），不能直接取 [0]
+            first = (data.get("candidates") or [{}])[0]
+            reason = data.get("promptFeedback") or first.get("finishReason")
             raise LLMError(f"Gemini 没有返回正文（{reason}）") from None
         if not text.strip():
             raise LLMError("Gemini 返回了空文本")
