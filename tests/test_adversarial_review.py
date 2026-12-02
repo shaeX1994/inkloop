@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -812,12 +813,68 @@ def test_agreed_downgrade_unblocks() -> None:
     assert "high→medium" in ar.render_comment(result, "m")  # type: ignore[arg-type]
 
 
-def test_disputed_downgrade_keeps_reviewer_severity() -> None:
+def test_unresolved_severity_dispute_escalates() -> None:
     first = {"status": "confirmed", "reason": "影响有限", "severity": "medium"}
     fake = _Debate(first, ["maintain"], [first])
     result = _debate_run(fake, rounds=1)
-    assert result.verdict == "REJECT"  # type: ignore[attr-defined]
-    assert _sole(result).severity is None  # type: ignore[attr-defined]
+    assert result.verdict == "ESCALATE"  # type: ignore[attr-defined]
+    d = _sole(result)
+    assert d.status == "disputed"  # type: ignore[attr-defined]
+    assert "仅严重度有分歧" in d.trail[-1]  # type: ignore[attr-defined]
+    assert [f.id for f, _ in ar.backlog_items(result)] == ["S1"]  # type: ignore[arg-type]
+
+
+def test_repeated_argument_stops_debate_early() -> None:
+    fake = _Debate(_rejected(), ["maintain"] * 3, [_rejected()] * 3)
+    result = _debate_run(fake, rounds=3)
+    assert fake.calls.count("rejudge") == 1  # 第二轮论据与第一轮相同，不再送主审
+    assert "无新证据" in " ".join(_sole(result).trail)  # type: ignore[attr-defined]
+    assert result.verdict == "ESCALATE"  # type: ignore[attr-defined]
+
+
+def test_trail_keeps_arguments_for_owner_and_next_round() -> None:
+    fake = _Debate(_rejected(), ["maintain"], [_rejected()])
+    result = _debate_run(fake, rounds=1)
+    trail = " ".join(_sole(result).trail)  # type: ignore[attr-defined]
+    assert "第 2 行没有校验" in trail  # 审查员论据
+    assert "第 3 行已有校验" in trail  # 主审理由
+    assert "第 2 行没有校验" in ar.render_comment(result, "m")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"id": "S1", "status": "rejected", "reason": "误报", "severity": "medium"},  # 非成立不能调
+        {"id": "S1", "status": "confirmed", "reason": "", "severity": "critical"},  # 不能上调
+    ],
+)
+def test_severity_adjustment_rules(item: dict[str, str]) -> None:
+    with pytest.raises(ar.ReviewProtocolError):
+        ar.parse_decisions(json.dumps({"decisions": [item]}), ["S1"], {"S1": "high"})
+
+
+def test_same_severity_is_not_an_adjustment() -> None:
+    item = {"id": "S1", "status": "confirmed", "reason": "", "severity": "high"}
+    d = ar.parse_decisions(json.dumps({"decisions": [item]}), ["S1"], {"S1": "high"})
+    assert d["S1"].severity is None
+
+
+def test_judge_is_called_in_batches() -> None:
+    findings = [ar.Finding(f"S{i}", "skeptic", "low", "a", "d", "r") for i in range(30)]
+    calls: list[int] = []
+
+    def judge(messages: list[dict[str, str]]) -> str:
+        ids = re.findall(r"id=(S\d+)", messages[1]["content"])
+        calls.append(len(ids))
+        return json.dumps(
+            {"decisions": [{"id": i, "status": "confirmed", "reason": ""} for i in ids]}
+        )
+
+    out = ar.judge_in_batches(
+        judge, lambda b: ar.build_judge_messages("i", "p", b, "d"), findings, lambda f: f
+    )
+    assert len(out) == 30
+    assert calls == [12, 12, 6]
 
 
 def test_confirmed_needs_no_debate() -> None:
@@ -886,3 +943,13 @@ def test_anthropic_chat_failure_is_redacted(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(RuntimeError) as e:
         ar.make_anthropic_chat(ar.Secret("sk-ant-secret"), "m")([{"role": "user", "content": "U"}])
     assert "sk-ant-secret" not in str(e.value)
+
+
+def test_anthropic_truncated_output_is_protocol_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Opener:
+        def open(self, req: object, timeout: float) -> _Resp:
+            return _Resp({"stop_reason": "max_tokens", "content": [{"type": "text", "text": "{"}]})
+
+    monkeypatch.setattr(ar.urllib.request, "build_opener", lambda *_: _Opener())
+    with pytest.raises(ar.ReviewProtocolError, match="截断"):
+        ar.make_anthropic_chat(ar.Secret("k"), "m")([{"role": "user", "content": "U"}])
