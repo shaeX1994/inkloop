@@ -62,6 +62,11 @@ STATUSES: tuple[Status, ...] = ("confirmed", "rejected", "needs_verification")  
 ALL_STATUSES: tuple[Status, ...] = (*STATUSES, "disputed")  # disputed 只由辩论用尽产生
 MAX_DEBATE_ROUNDS = 3  # 审查员与主审最多来回 3 轮，仍不一致就交给所有者裁决
 JUDGE_BATCH = 12  # 主审每次最多裁决的条数，避免长输出被截断
+# 时间预算：workflow 超时 40 分钟。单次模型调用最坏约 9.5 分钟（3×180s + 退避），
+# 一轮辩论 = 答辩 + 复判两次串行调用。剩余时间不够一整轮时停止辩论、按分歧交所有者，
+# 留出发布报告的时间。
+REVIEW_BUDGET_SECONDS = 32 * 60
+ROUND_WORST_SECONDS = 2 * 570
 ARG_SNIPPET = 160  # 辩论记录里每条论据保留的字数
 DEFAULT_JUDGE_MODEL = "claude-opus-5-5"
 STATUS_TEXT: dict[str, str] = {
@@ -643,6 +648,25 @@ ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_MAX_TOKENS = 8000
 
 
+def _anthropic_text(body: Any) -> str:
+    """在适配边界校验 Claude 响应的形状；任何不符都按协议错误处理。"""
+    if not isinstance(body, dict):
+        raise ReviewProtocolError("Claude 响应不是 JSON 对象")
+    if body.get("stop_reason") == "max_tokens":
+        raise ReviewProtocolError("主审输出被截断（达到 max_tokens）")
+    blocks = body.get("content")
+    if not isinstance(blocks, list):
+        raise ReviewProtocolError("Claude 响应缺少 content 数组")
+    texts = [
+        b["text"]
+        for b in blocks
+        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+    ]
+    if not texts:
+        raise ReviewProtocolError("响应中没有文本内容")
+    return "".join(texts)
+
+
 def make_anthropic_chat(api_key: Secret, model: str) -> ChatFn:
     """主审用 Claude（与审查员 OpenAI 跨厂商）。消息格式与 ChatFn 一致：首条为 system。"""
     opener = urllib.request.build_opener(_NoRedirect)
@@ -686,13 +710,7 @@ def make_anthropic_chat(api_key: Secret, model: str) -> ChatFn:
             ) as e:
                 last_error = type(e).__name__
             else:
-                if body.get("stop_reason") == "max_tokens":
-                    raise ReviewProtocolError("主审输出被截断（达到 max_tokens）")
-                blocks = body.get("content", [])
-                texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
-                if not texts:
-                    raise ReviewProtocolError("响应中没有文本内容")
-                return "".join(texts)
+                return _anthropic_text(body)
             time.sleep(2**attempt * 5)
         raise RuntimeError(_redact(f"Anthropic 调用失败：{last_error}", [api_key]))
 
@@ -866,7 +884,9 @@ def record_backlog(repo: str, pr: str, token: Secret, result: ReviewResult, head
             "POST",
             {
                 "title": BACKLOG_TITLE,
-                "body": "跨模型审查中未阻断合并的 Medium / Low 问题和待验证项，按 PR 汇总。"
+                "body": "跨模型审查中未阻断合并的 Medium / Low 问题、待验证项，以及主审与审查员"
+                "辩论后仍有分歧的条目（归类为「分歧」的 Critical/High 需所有者裁决），"
+                "按 PR 汇总。"
                 "处理完一条就在对应评论里勾掉或回复；全部处理完可关闭本 issue。",
             },
         )
@@ -1000,8 +1020,10 @@ def debate(
     reviewer: ChatFn,
     judge: ChatFn,
     max_rounds: int = MAX_DEBATE_ROUNDS,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Decision]:
-    """主审有异议的条目交回审查员答辩，直到双方一致；用尽轮数仍不一致的标为分歧。
+    """主审有异议的条目交回审查员答辩，直到双方一致；用尽轮数或时间预算仍不一致的标为分歧。
 
     每轮的论据与回应都记进 trail：后续答辩、复判和最终评论用的是同一份记录。
     审查员重复上一轮的论据视为没有新证据，不再继续，直接按分歧处理。
@@ -1011,8 +1033,12 @@ def debate(
     last_arg: dict[str, str] = {}
     stuck: list[str] = []
     open_ids = [fid for fid, d in out.items() if _needs_debate(by_id[fid], d)]
+    out_of_time = False
     for rnd in range(1, max_rounds + 1):
         if not open_ids:
+            break
+        if deadline is not None and deadline - clock() < ROUND_WORST_SECONDS:
+            out_of_time = True
             break
         responses = parse_responses(
             reviewer(
@@ -1052,8 +1078,9 @@ def debate(
     for fid in [*open_ids, *stuck]:
         d = out[fid]
         what = "仅严重度有分歧" if d.status == "confirmed" else "归类有分歧"
+        why = "时间预算用尽，" if out_of_time and fid in open_ids else ""
         out[fid] = replace(
-            d, status="disputed", trail=(*d.trail, f"未达成一致（{what}），交所有者裁决")
+            d, status="disputed", trail=(*d.trail, f"{why}未达成一致（{what}），交所有者裁决")
         )
     return out
 
@@ -1071,6 +1098,7 @@ def run_review(
 ) -> ReviewResult:
     """chat 是审查员（OpenAI）；judge_chat 是主审（默认 Claude，未配置时与审查员同一模型）。"""
     judge = judge_chat or chat
+    deadline = time.monotonic() + REVIEW_BUDGET_SECONDS
     diff = filter_diff(diff)
     if not diff.strip():
         return ReviewResult("PASS", "没有需要审查的代码改动。")
@@ -1135,6 +1163,7 @@ def run_review(
                 reviewer=chat,
                 judge=judge,
                 max_rounds=max_debate_rounds,
+                deadline=deadline,
             )
         except Exception as e:  # noqa: BLE001 - 主审或辩论失败一律判 ERROR（失败关闭）
             result.errors.append(f"主审判断失败：{type(e).__name__}: {e}")

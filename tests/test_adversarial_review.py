@@ -953,3 +953,23 @@ def test_anthropic_truncated_output_is_protocol_error(monkeypatch: pytest.Monkey
     monkeypatch.setattr(ar.urllib.request, "build_opener", lambda *_: _Opener())
     with pytest.raises(ar.ReviewProtocolError, match="截断"):
         ar.make_anthropic_chat(ar.Secret("k"), "m")([{"role": "user", "content": "U"}])
+
+
+def test_debate_stops_when_time_budget_is_short() -> None:
+    fake = _Debate(_rejected(), ["maintain"], [_rejected()])
+    f = ar.Finding("S1", "skeptic", "high", "a", "d", "r")
+    first = {"S1": ar.Decision("S1", "rejected", "误报")}
+    out = ar.debate(
+        "i", "p", "d", [f], first, reviewer=fake, judge=fake, deadline=100.0, clock=lambda: 50.0
+    )
+    assert out["S1"].status == "disputed"
+    assert "时间预算用尽" in out["S1"].trail[-1]
+    assert fake.calls == []  # 时间不够一整轮，不再调用模型
+
+
+@pytest.mark.parametrize(
+    "body", [[], {"content": "x"}, {"content": [{"type": "text", "text": 1}]}, {"content": [1]}]
+)
+def test_anthropic_bad_shape_is_protocol_error(body: object) -> None:
+    with pytest.raises(ar.ReviewProtocolError):
+        ar._anthropic_text(body)

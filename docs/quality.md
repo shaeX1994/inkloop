@@ -70,7 +70,7 @@ agent 每次改代码都按这个顺序：
 | 审查者 | 职责 | 是否卡合并 |
 |---|---|---|
 | CodeRabbit | 通用代码审查；对敏感路径收紧自动批准的风险门槛 | 是（approve） |
-| OpenAI 对抗审查 | 跨模型找 Claude 的盲区：Skeptic / Architect / Minimalist 三个视角 + 主审 | 是（REJECT / ERROR 阻止合并） |
+| OpenAI 对抗审查 | 跨模型找 Claude 的盲区：Skeptic / Architect / Minimalist 三个视角 + 主审 | 是（REJECT / ESCALATE / ERROR 阻止合并；ESCALATE = Claude 主审与 GPT 审查员辩论后仍有 Critical/High 分歧，需所有者裁决。配置 `ANTHROPIC_API_KEY` 即同意把 PR 描述、diff、原则与发现同时发给 Anthropic） |
 | CodeQL | 安全静态分析 | 是 |
 | Sourcery | 补充意见 | 否，但讨论必须已解决 |
 | 人工 | 架构、安全、性能、业务正确性 | PR 描述中"需要人工关注"一节列出 |
