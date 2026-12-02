@@ -67,7 +67,7 @@ JUDGE_BATCH = 12  # 主审每次最多裁决的条数，避免长输出被截断
 # 留出发布报告的时间。
 REVIEW_BUDGET_SECONDS = 32 * 60
 ROUND_WORST_SECONDS = 2 * 570
-ARG_SNIPPET = 160  # 辩论记录里每条论据保留的字数
+ARG_SNIPPET = 400  # 辩论记录里每条论据保留的字数
 DEFAULT_JUDGE_MODEL = "claude-opus-5-5"
 STATUS_TEXT: dict[str, str] = {
     "confirmed": "成立",
@@ -368,6 +368,28 @@ def parse_findings(text: str, lens: str) -> list[Finding]:
     return out
 
 
+def _parse_adjustment(
+    fid: str, raw: Any, status: str, reason: str, original: Severity | None
+) -> Severity | None:
+    """主审的严重度调整：只有成立项可调，只能下调，必须有理由；同级视为未调整。"""
+    if raw in (None, ""):
+        return None
+    if raw not in SEVERITIES:
+        raise ReviewProtocolError(f"{fid} 的 severity 不是 critical/high/medium/low")
+    severity: Severity = raw
+    if original is None:
+        return severity
+    if status != "confirmed":
+        raise ReviewProtocolError(f"{fid} 判为{STATUS_TEXT[status]}时不能调整严重度")
+    if SEVERITIES.index(severity) < SEVERITIES.index(original):
+        raise ReviewProtocolError(f"{fid} 的严重度只能下调")
+    if severity == original:
+        return None
+    if not reason.strip():
+        raise ReviewProtocolError(f"{fid} 下调严重度但没有给出理由")
+    return severity
+
+
 def parse_decisions(
     text: str, expected_ids: Sequence[str], original: dict[str, Severity] | None = None
 ) -> dict[str, Decision]:
@@ -397,19 +419,9 @@ def parse_decisions(
         if status != "confirmed" and not reason.strip():
             # 不成立 / 待验证会解除阻断，必须给出依据
             raise ReviewProtocolError(f"{fid} 判为{STATUS_TEXT[status]}但没有给出理由")
-        severity = item.get("severity")
-        if severity in (None, ""):
-            severity = None
-        elif severity not in SEVERITIES:
-            raise ReviewProtocolError(f"{fid} 的 severity 不是 critical/high/medium/low")
-        if severity is not None and original is not None:
-            orig = SEVERITIES.index(original[fid])
-            if status != "confirmed":
-                raise ReviewProtocolError(f"{fid} 判为{STATUS_TEXT[status]}时不能调整严重度")
-            if SEVERITIES.index(severity) < orig:
-                raise ReviewProtocolError(f"{fid} 的严重度只能下调")
-            if SEVERITIES.index(severity) == orig:
-                severity = None
+        severity = _parse_adjustment(
+            fid, item.get("severity"), status, reason, original[fid] if original else None
+        )
         out[fid] = Decision(fid, status, reason.strip(), severity)
     missing = expected - out.keys()
     if missing:
@@ -903,11 +915,16 @@ def record_backlog(repo: str, pr: str, token: Secret, result: ReviewResult, head
 
 
 def build_rebuttal_messages(
-    intent: str, principles: str, diff: str, items: Sequence[tuple[Finding, Decision]]
+    intent: str,
+    principles: str,
+    diff: str,
+    lens: Lens,
+    items: Sequence[tuple[Finding, Decision]],
 ) -> list[dict[str, str]]:
-    """把主审的驳回 / 待验证 / 下调交回审查员：接受（withdraw）或坚持并补充证据（maintain）。"""
+    """把主审的异议交回提出发现的那个视角：接受（withdraw）或坚持并补证（maintain）。"""
     system = (
-        "你是对抗式代码审查员。主审对你的部分发现提出了异议（驳回、待验证或认为严重度被夸大）。"
+        f"你是对抗式代码审查员，视角是{lens.name}：{lens.questions}\n"
+        "主审对你此前的部分发现提出了异议（驳回、待验证或认为严重度被夸大）。"
         "逐条重新对照 diff：主审的理由成立就接受（withdraw），不要为了坚持而坚持；"
         "你仍然认为发现成立、或严重度不应下调，就坚持（maintain），并给出主审没有考虑到的具体代码证据"
         "或触发场景。不要重复此前交锋里已经给过的论据：没有新证据就接受主审意见。\n"
@@ -917,6 +934,9 @@ def build_rebuttal_messages(
     )
     listing = "\n".join(
         f"- id={f.id} [{f.severity}] {f.location}：{f.description}\n"
+        f"  你的建议：{f.recommendation}"
+        + (f"（原则：{f.principle}）" if f.principle else "")
+        + "\n"
         f"  主审：{STATUS_TEXT[d.status]}"
         + (f"，严重度下调为 {d.severity}" if d.severity else "")
         + f"。理由：{d.reason}"
@@ -959,7 +979,9 @@ def build_rejudge_messages(
     history = "\n".join(
         f"- id={f.id}：你上一轮判{STATUS_TEXT[d.status]}"
         + (f"（下调为 {d.severity}）" if d.severity else "")
-        + f"，理由：{d.reason}\n  审查员坚持：{arg}"
+        + f"，理由：{d.reason}\n"
+        + ("  此前交锋：" + "；".join(d.trail) + "\n" if d.trail else "")
+        + f"  审查员本轮坚持：{arg}"
         for f, d, arg in items
     )
     messages[1]["content"] += (
@@ -1010,6 +1032,28 @@ def judge_in_batches(
     return out
 
 
+def _rebut_in_batches(
+    intent: str,
+    principles: str,
+    diff: str,
+    *,
+    reviewer: ChatFn,
+    by_id: dict[str, Finding],
+    decisions: dict[str, Decision],
+    ids: Sequence[str],
+) -> dict[str, tuple[Position, str]]:
+    """按视角分组、按批次交回审查员答辩，逐批校验编号后合并。"""
+    out: dict[str, tuple[Position, str]] = {}
+    for lens_key in dict.fromkeys(by_id[i].lens for i in ids):
+        group = [i for i in ids if by_id[i].lens == lens_key]
+        for k in range(0, len(group), JUDGE_BATCH):
+            batch = group[k : k + JUDGE_BATCH]
+            items = [(by_id[i], decisions[i]) for i in batch]
+            messages = build_rebuttal_messages(intent, principles, diff, LENSES[lens_key], items)
+            out.update(parse_responses(reviewer(messages), batch))
+    return out
+
+
 def debate(
     intent: str,
     principles: str,
@@ -1030,9 +1074,12 @@ def debate(
     """
     by_id = {f.id: f for f in findings}
     out = dict(decisions)
-    last_arg: dict[str, str] = {}
-    stuck: list[str] = []
     open_ids = [fid for fid, d in out.items() if _needs_debate(by_id[fid], d)]
+    for fid in open_ids:
+        d = out[fid]
+        lowered = f"，建议下调到 {d.severity}" if d.severity else ""
+        first = f"主审初判{STATUS_TEXT[d.status]}{lowered}（{_short(d.reason) or '无补充理由'}）"
+        out[fid] = replace(d, trail=(*d.trail, first))
     out_of_time = False
     for rnd in range(1, max_rounds + 1):
         if not open_ids:
@@ -1040,25 +1087,17 @@ def debate(
         if deadline is not None and deadline - clock() < ROUND_WORST_SECONDS:
             out_of_time = True
             break
-        responses = parse_responses(
-            reviewer(
-                build_rebuttal_messages(
-                    intent, principles, diff, [(by_id[i], out[i]) for i in open_ids]
-                )
-            ),
-            open_ids,
+        responses = _rebut_in_batches(
+            intent, principles, diff, reviewer=reviewer, by_id=by_id, decisions=out, ids=open_ids
         )
         maintained: list[tuple[Finding, Decision, str]] = []
         for fid in open_ids:
             position, argument = responses[fid]
             d = out[fid]
             if position == "withdraw":
-                out[fid] = replace(d, trail=(*d.trail, f"第{rnd}轮审查员接受主审意见"))
-            elif " ".join(argument.split()) == last_arg.get(fid):
-                out[fid] = replace(d, trail=(*d.trail, f"第{rnd}轮审查员重复上一轮论据，无新证据"))
-                stuck.append(fid)
+                note = f"（{_short(argument)}）" if argument else ""
+                out[fid] = replace(d, trail=(*d.trail, f"第{rnd}轮审查员接受主审意见{note}"))
             else:
-                last_arg[fid] = " ".join(argument.split())
                 maintained.append((by_id[fid], d, argument))
         open_ids = []
         if not maintained:
@@ -1075,10 +1114,14 @@ def debate(
             out[f.id] = replace(nd, trail=(*old.trail, step))
             if _needs_debate(f, nd):
                 open_ids.append(f.id)
-    for fid in [*open_ids, *stuck]:
+    for fid in open_ids:
         d = out[fid]
-        what = "仅严重度有分歧" if d.status == "confirmed" else "归类有分歧"
-        why = "时间预算用尽，" if out_of_time and fid in open_ids else ""
+        what = (
+            f"仅严重度有分歧：审查员 {by_id[fid].severity}，主审 {d.severity}"
+            if d.status == "confirmed"
+            else "归类有分歧"
+        )
+        why = "时间预算用尽，" if out_of_time else ""
         out[fid] = replace(
             d, status="disputed", trail=(*d.trail, f"{why}未达成一致（{what}），交所有者裁决")
         )

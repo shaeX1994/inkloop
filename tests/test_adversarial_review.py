@@ -824,12 +824,43 @@ def test_unresolved_severity_dispute_escalates() -> None:
     assert [f.id for f, _ in ar.backlog_items(result)] == ["S1"]  # type: ignore[arg-type]
 
 
-def test_repeated_argument_stops_debate_early() -> None:
-    fake = _Debate(_rejected(), ["maintain"] * 3, [_rejected()] * 3)
-    result = _debate_run(fake, rounds=3)
-    assert fake.calls.count("rejudge") == 1  # 第二轮论据与第一轮相同，不再送主审
-    assert "无新证据" in " ".join(_sole(result).trail)  # type: ignore[attr-defined]
-    assert result.verdict == "ESCALATE"  # type: ignore[attr-defined]
+def test_rebuttals_go_to_original_lens_in_batches() -> None:
+    findings = [
+        ar.Finding(f"{p}{i}", lens, "high", "a", "d", "r")
+        for p, lens in (("S", "skeptic"), ("A", "architect"))
+        for i in range(14)
+    ]
+    first = {f.id: ar.Decision(f.id, "rejected", "误报") for f in findings}
+    batches: list[tuple[str, int]] = []
+
+    def reviewer(messages: list[dict[str, str]]) -> str:
+        ids = re.findall(r"id=([SA]\d+)", messages[1]["content"])
+        lens = "Skeptic" if "Skeptic" in messages[0]["content"] else "Architect"
+        batches.append((lens, len(ids)))
+        return json.dumps(
+            {"responses": [{"id": i, "position": "withdraw", "argument": ""} for i in ids]}
+        )
+
+    def judge(_: list[dict[str, str]]) -> str:
+        raise AssertionError("全部撤回，不需要复判")
+
+    out = ar.debate("i", "p", "d", findings, first, reviewer=reviewer, judge=judge)
+    assert all(d.status == "rejected" for d in out.values())
+    assert batches == [("Skeptic", 12), ("Skeptic", 2), ("Architect", 12), ("Architect", 2)]
+
+
+def test_rejudge_sees_whole_trail() -> None:
+    f = ar.Finding("S1", "skeptic", "high", "a", "d", "r")
+    d = ar.Decision("S1", "rejected", "不可达", trail=("第1轮审查员坚持（调用路径可达）",))
+    content = ar.build_rejudge_messages("i", "p", "diff", [(f, d, "会损坏数据")])[1]["content"]
+    assert "调用路径可达" in content
+    assert "会损坏数据" in content
+
+
+def test_downgrade_needs_reason() -> None:
+    item = {"id": "S1", "status": "confirmed", "reason": "", "severity": "medium"}
+    with pytest.raises(ar.ReviewProtocolError, match="理由"):
+        ar.parse_decisions(json.dumps({"decisions": [item]}), ["S1"], {"S1": "high"})
 
 
 def test_trail_keeps_arguments_for_owner_and_next_round() -> None:
@@ -838,6 +869,7 @@ def test_trail_keeps_arguments_for_owner_and_next_round() -> None:
     trail = " ".join(_sole(result).trail)  # type: ignore[attr-defined]
     assert "第 2 行没有校验" in trail  # 审查员论据
     assert "第 3 行已有校验" in trail  # 主审理由
+    assert trail.startswith("主审初判不成立")  # 初判理由不因改判而丢失
     assert "第 2 行没有校验" in ar.render_comment(result, "m")  # type: ignore[arg-type]
 
 
