@@ -15,3 +15,6 @@ writer_model = "gemini-2.5-pro"   # 按你账号实际可用的模型填写
 
 [wechat]
 # proxy = "http://user:pass@your-fixed-ip-host:port"  # 可选：固定出口 IP
+
+[openai]
+judge_model = "gpt-6.2-astra"   # 文章自评模型，按你账号实际可用的模型填写

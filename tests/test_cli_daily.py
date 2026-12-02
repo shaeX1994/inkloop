@@ -318,3 +318,12 @@ def test_check_schedule_query_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cli.subprocess, "run", boom)
     assert not cli._check_schedule()[0]
+
+
+def test_openai_judge_404_gives_config_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake(*_: Any, **__: Any) -> dict[str, Any]:
+        raise HttpError("nf", 404)
+
+    monkeypatch.setattr(llm, "request_json", fake)
+    with pytest.raises(LLMError, match="judge_model"):
+        llm.OpenAIJudge(llm.SecretStr("k"), "gpt-x").judge("s", "u")

@@ -134,7 +134,7 @@ class GeminiSettings(_Strict):
 
 
 class OpenAISettings(_Strict):
-    judge_model: NonEmptyStr = "gpt-5-mini"  # 文章自评模型（与写作模型跨厂商）
+    judge_model: NonEmptyStr = "gpt-6.2-astra"  # 文章自评模型（与写作模型跨厂商；与 CI 审查同款）
 
 
 class WeChatSettings(_Strict):

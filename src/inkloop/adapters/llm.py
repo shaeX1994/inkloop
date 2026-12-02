@@ -107,7 +107,17 @@ class OpenAIJudge:
             "response_format": {"type": "json_object"},
         }
         headers = {"Authorization": f"Bearer {self._key.get_secret_value()}"}
-        data = request_json(f"{self._base}/chat/completions", payload, headers=headers, timeout=300)
+        try:
+            data = request_json(
+                f"{self._base}/chat/completions", payload, headers=headers, timeout=300
+            )
+        except HttpError as e:
+            if e.status == HTTP_NOT_FOUND:
+                raise LLMError(
+                    f"OpenAI 模型 {self.model} 不可用（404）："
+                    "请在 workspace/settings.toml 的 [openai] judge_model 填写账号可用的模型"
+                ) from None
+            raise
         try:
             content = data["choices"][0]["message"]["content"]
             result = json.loads(content)
