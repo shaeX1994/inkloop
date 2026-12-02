@@ -261,3 +261,60 @@ def test_find_draft_matches_title(monkeypatch: pytest.MonkeyPatch) -> None:
     c, _ = _client(monkeypatch, {"draft/batchget": items})
     assert c.find_draft("芒市") == "m2"
     assert c.find_draft("没有") is None
+
+
+# ---------------------------------------------------------------- preflight
+
+
+def test_preflight_all_ok(monkeypatch: pytest.MonkeyPatch, workspace_dir: Path) -> None:
+    (workspace_dir / "topics.md").write_text("- [ ] 芒市\n", encoding="utf-8")
+    monkeypatch.setattr(cli.WeChatClient, "draft_count", lambda self: 1)
+    monkeypatch.setattr(cli, "find_songti", lambda: Path("f.ttc"))
+    monkeypatch.setattr(cli, "_check_schedule", lambda: (True, "计划任务已注册"))
+    assert cli.main(["preflight"]) == 0
+
+
+def test_preflight_reports_each_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(self: object) -> int:
+        raise HttpError("连接失败")
+
+    monkeypatch.setattr(cli.WeChatClient, "draft_count", fail)
+    monkeypatch.setattr(cli, "find_songti", lambda: None)
+    monkeypatch.setattr(cli, "_check_schedule", lambda: (False, "计划任务 inkloop-daily 不存在"))
+    assert cli.main(["preflight"]) == 1
+    out = capsys.readouterr().out
+    assert out.count("[x]") == 4  # 接口、字体、选题、计划任务
+
+
+def test_preflight_bad_config_returns_1(workspace_dir: Path) -> None:
+    (workspace_dir / "settings.toml").write_text("[gemini]\n", encoding="utf-8")
+    assert cli.main(["preflight"]) == 1
+
+
+def test_check_schedule_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    assert cli._check_schedule()[0]
+
+
+def test_check_schedule_missing_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+
+    class R:
+        returncode = 1
+
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: R())
+    ok, msg = cli._check_schedule()
+    assert not ok
+    assert "不存在" in msg
+
+
+def test_check_schedule_query_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+
+    def boom(*_: Any, **__: Any) -> None:
+        raise OSError("no schtasks")
+
+    monkeypatch.setattr(cli.subprocess, "run", boom)
+    assert not cli._check_schedule()[0]

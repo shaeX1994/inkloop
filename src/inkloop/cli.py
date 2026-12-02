@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import subprocess
 import sys
 
 from inkloop import __version__
@@ -18,7 +19,8 @@ from inkloop.config import (
     secrets_path,
     workspace_path,
 )
-from inkloop.core.daily import run_daily
+from inkloop.core.cover import find_songti
+from inkloop.core.daily import find_unfinished, next_topic, run_daily
 from inkloop.redaction import redact, setup_logging
 
 log = logging.getLogger("inkloop")
@@ -83,6 +85,57 @@ def cmd_wechat_check(_: argparse.Namespace) -> int:
     return 0
 
 
+TASK_NAME = "inkloop-daily"
+
+
+def _check_schedule() -> tuple[bool, str]:
+    """Windows 上确认计划任务确实注册了（昨晚就是因为没注册而整晚没跑）。"""
+    if sys.platform != "win32":
+        return True, "非 Windows，跳过计划任务检查"
+    try:
+        r = subprocess.run(  # noqa: S603 - 固定参数，不拼接外部输入
+            ["schtasks", "/query", "/tn", TASK_NAME],  # noqa: S607 - 系统自带命令
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"无法查询计划任务：{type(e).__name__}"
+    if r.returncode != 0:
+        return False, f"计划任务 {TASK_NAME} 不存在，夜里不会运行"
+    return True, f"计划任务 {TASK_NAME} 已注册"
+
+
+def cmd_preflight(_: argparse.Namespace) -> int:
+    """无人值守运行前的检查清单：全部 [ok] 才能放心离开。"""
+    checks: list[tuple[bool, str]] = []
+    try:
+        settings, secrets = load_settings(), load_secrets()
+    except ConfigError as e:
+        _out(f"[x] 配置：{e}")
+        return 1
+    missing = [k for k in ("gemini", "openai", "wechat") if getattr(secrets, k) is None]
+    checks.append(
+        (not missing, "密钥段齐全" if not missing else f"缺少密钥段：{'、'.join(missing)}")
+    )
+    client = _wechat_client(secrets, settings)
+    if client is not None:
+        try:
+            checks.append((True, f"公众号接口可用（草稿箱 {client.draft_count()} 篇）"))
+        except Exception as e:  # noqa: BLE001 - 自检命令：任何失败都转成可读提示
+            checks.append((False, f"公众号接口：{e}"))
+    checks.append(
+        (find_songti() is not None, "找到宋体字体" if find_songti() else "没有中文宋体，封面会失败")
+    )
+    ws = workspace_path()
+    has_work = next_topic(ws / "topics.md") is not None or find_unfinished(ws / "out") is not None
+    checks.append((has_work, "有待写选题或未完成任务" if has_work else "topics.md 里没有待写选题"))
+    checks.append(_check_schedule())
+    for ok, msg in checks:
+        _out(f"[{'ok' if ok else 'x'}] {msg}")
+    return 0 if all(ok for ok, _ in checks) else 1
+
+
 def cmd_daily(_: argparse.Namespace) -> int:
     """每日任务，可重复执行。"""
     try:
@@ -130,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="检查配置（不输出密钥）").set_defaults(func=cmd_doctor)
     sub.add_parser("wechat-check", help="检查公众号接口连通性").set_defaults(func=cmd_wechat_check)
+    sub.add_parser("preflight", help="无人值守运行前的检查清单").set_defaults(func=cmd_preflight)
     sub.add_parser("daily", help="写今天的文章并存入草稿箱（可重复执行）").set_defaults(
         func=cmd_daily
     )
