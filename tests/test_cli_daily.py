@@ -134,6 +134,23 @@ def test_gemini_falls_back_to_available_pro_model(monkeypatch: pytest.MonkeyPatc
                     "supportedGenerationMethods": ["generateContent"],
                 },
                 {"name": "models/gemini-3-pro", "supportedGenerationMethods": ["generateContent"]},
+                # 名称含 -pro 但不是纯文本写作模型，不能被选中（今天的事故）
+                {
+                    "name": "models/nano-banana-pro-preview",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+                {
+                    "name": "models/gemini-3-pro-image-preview",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+                {
+                    "name": "models/gemini-3.1-pro-preview-customtools",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
+                {
+                    "name": "models/gemini-2.9-pro-preview",
+                    "supportedGenerationMethods": ["generateContent"],
+                },
                 {"name": "models/embed", "supportedGenerationMethods": ["embedContent"]},
             ]
             return {"models": models}

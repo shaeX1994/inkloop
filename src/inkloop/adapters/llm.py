@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from pydantic import SecretStr
@@ -20,6 +21,14 @@ HTTP_BAD_REQUEST, HTTP_NOT_FOUND = 400, 404
 
 def _base(url: SecretStr | None, default: str) -> str:
     return require_https(url.get_secret_value()) if url else default
+
+
+TEXT_PRO_MODEL = re.compile(r"gemini-(\d+(?:\.\d+)?)-pro(?:-preview)?")
+
+
+def _version(name: str) -> tuple[float, bool]:
+    m = TEXT_PRO_MODEL.fullmatch(name)
+    return (float(m.group(1)) if m else 0.0, not name.endswith("-preview"))
 
 
 def _is_tool_error(body: str) -> bool:
@@ -58,8 +67,9 @@ class GeminiWriter:
             for m in data.get("models", [])
             if "generateContent" in m.get("supportedGenerationMethods", [])
         ]
-        # 只在同档（pro）模型里替换，不降级到能力未知的模型
-        pro = sorted((n for n in names if "-pro" in n and "vision" not in n), reverse=True)
+        # 只在同档的纯文本 pro 模型里替换：名称必须是 gemini-<版本>-pro[-preview]，
+        # 排除图像、语音、工具专用等变体（今天的事故：名称含 -pro 的图像模型被选中写了第二版）
+        pro = sorted((n for n in names if TEXT_PRO_MODEL.fullmatch(n)), key=_version, reverse=True)
         return pro[0] if pro else None
 
     def generate(self, prompt: str) -> str:
