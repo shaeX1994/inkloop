@@ -34,13 +34,14 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 Severity = Literal["critical", "high", "medium", "low"]
-Status = Literal["confirmed", "rejected", "needs_verification"]
-Verdict = Literal["PASS", "CONTESTED", "REJECT", "ERROR"]
+Status = Literal["confirmed", "rejected", "needs_verification", "disputed"]
+Verdict = Literal["PASS", "CONTESTED", "REJECT", "ESCALATE", "ERROR"]
+Position = Literal["withdraw", "maintain"]
 
 COMMENT_MARKER = "<!-- inkloop:adversarial-review -->"
 DEFAULT_MODEL = "gpt-6.2-astra"
@@ -57,11 +58,15 @@ LOCK_PATHS = re.compile(r"(^|/)(uv\.lock|.*\.lock)$")
 _LOCK_KEEP = re.compile(r"^[+-]\s*(name|version|source)\s*=")
 SEVERITIES: tuple[Severity, ...] = ("critical", "high", "medium", "low")
 BLOCKING: frozenset[str] = frozenset({"critical", "high"})
-STATUSES: tuple[Status, ...] = ("confirmed", "rejected", "needs_verification")
+STATUSES: tuple[Status, ...] = ("confirmed", "rejected", "needs_verification")  # 主审可给出的归类
+ALL_STATUSES: tuple[Status, ...] = (*STATUSES, "disputed")  # disputed 只由辩论用尽产生
+MAX_DEBATE_ROUNDS = 3  # 审查员与主审最多来回 3 轮，仍不一致就交给所有者裁决
+DEFAULT_JUDGE_MODEL = "claude-opus-5-5"
 STATUS_TEXT: dict[str, str] = {
     "confirmed": "成立",
     "rejected": "不成立",
     "needs_verification": "待验证",
+    "disputed": "分歧",
 }
 # 低风险纯文档改动可跳过跨模型审查（规范第七节第 8 条）。
 # 给 agent 的指令文件（AGENTS.md、CLAUDE.md、.claude/、.github/）会改变行为，不算低风险。
@@ -122,10 +127,17 @@ class Decision:
     finding_id: str
     status: Status
     reason: str
+    severity: Severity | None = None  # 主审认为严重度被夸大时给出的下调值
+    trail: tuple[str, ...] = ()  # 辩论经过，按轮记录
 
     @property
     def accept(self) -> bool:
         return self.status == "confirmed"
+
+
+def effective_severity(f: Finding, d: Decision | None) -> Severity:
+    """双方就下调达成一致时用主审的严重度，否则保留审查员的（保守）。"""
+    return d.severity if d is not None and d.severity is not None else f.severity
 
 
 @dataclass
@@ -137,6 +149,7 @@ class ReviewResult:
     errors: list[str] = field(default_factory=list)
     lenses: list[str] = field(default_factory=list)
     truncated: bool = False
+    judge_model: str = ""
 
 
 # ---------------------------------------------------------------- diff
@@ -265,16 +278,19 @@ def build_judge_messages(
     intent: str, principles: str, findings: Sequence[Finding], diff: str
 ) -> list[dict[str, str]]:
     system = (
-        "你是主审（lead reviewer）。下面是对抗式审查员给出的发现，以及被审查的 diff。"
-        "审查员被设计为挑剔的，并非每条都值得处理，不能无条件接受。以作者意图和项目工程原则为框架，"
-        "对照 diff 中的代码逐条归类：confirmed（成立：能用代码逻辑、需求或语言规则证明）；"
-        "rejected（不成立：误解、缺上下文或不符合项目约束，理由必须指出与发现矛盾的具体代码证据）；"
-        "needs_verification（待验证：上下文不足以判断，理由写明缺什么信息、如何验证）。"
-        "不要把猜测当事实；对真实风险不要手软。\n"
+        "你是主审（lead reviewer），代表作者一方，与对抗式审查员意见独立。"
+        "下面是审查员的发现和被审查的 diff。审查员被要求挑剔，发现只是待证明的假设："
+        "对每一条先主动寻找反证（diff 里已有的校验、调用约束、项目约束、"
+        "发现所述场景在本项目里是否现实），找不到反证、且能用代码逻辑、需求或语言规则证明时才判成立。"
+        "该驳回就驳回，不要为了显得严格而照单全收；对真实风险也不要手软。\n"
+        "归类：confirmed（成立）；rejected（不成立，理由必须指出与发现矛盾的具体代码证据）；"
+        "needs_verification（待验证：缺什么信息、如何验证）。"
+        "问题成立但严重度被夸大时，判 confirmed 并在 severity 给出你认为合适的更低级别"
+        "（critical = 密钥泄露、安全漏洞、数据丢失；high = 现实输入下的错误行为）。\n"
         + _UNTRUSTED_NOTE
         + '\n只输出 JSON：{"decisions":[{"id":"发现编号",'
-        + '"status":"confirmed|rejected|needs_verification","reason":"一句话理由"}]}。'
-        + "每个发现编号必须恰好出现一次。用中文。"
+        + '"status":"confirmed|rejected|needs_verification","reason":"一句话理由",'
+        + '"severity":"可选，下调后的级别"}]}。每个发现编号必须恰好出现一次。用中文。'
     )
     listing = "\n".join(
         f"- id={f.id} [{f.severity}] ({LENSES[f.lens].name}) {f.location}：{f.description}"
@@ -367,7 +383,12 @@ def parse_decisions(text: str, expected_ids: Sequence[str]) -> dict[str, Decisio
         if status != "confirmed" and not reason.strip():
             # 不成立 / 待验证会解除阻断，必须给出依据
             raise ReviewProtocolError(f"{fid} 判为{STATUS_TEXT[status]}但没有给出理由")
-        out[fid] = Decision(fid, status, reason.strip())
+        severity = item.get("severity")
+        if severity in (None, ""):
+            severity = None
+        elif severity not in SEVERITIES:
+            raise ReviewProtocolError(f"{fid} 的 severity 不是 critical/high/medium/low")
+        out[fid] = Decision(fid, status, reason.strip(), severity)
     missing = expected - out.keys()
     if missing:
         raise ReviewProtocolError(f"主审漏判了 {len(missing)} 条发现")
@@ -379,9 +400,11 @@ def decide_verdict(
 ) -> Verdict:
     if errors:
         return "ERROR"
-    blocking = [f for f in findings if f.severity in BLOCKING]
+    blocking = [f for f in findings if effective_severity(f, decisions.get(f.id)) in BLOCKING]
     if any(decisions[f.id].accept for f in blocking):
         return "REJECT"
+    if any(decisions[f.id].status == "disputed" for f in blocking):
+        return "ESCALATE"
     if blocking:
         return "CONTESTED"
     return "PASS"
@@ -393,6 +416,7 @@ _VERDICT_TEXT: dict[Verdict, str] = {
     "PASS": "✅ PASS：没有阻断性问题",
     "CONTESTED": "⚠️ CONTESTED：有 critical/high 发现，但经核实不成立或待验证，不阻断合并",
     "REJECT": "❌ REJECT：存在确认成立的 critical/high 问题，修复后才能合并",
+    "ESCALATE": "⚖️ ESCALATE：主审与审查员辩论后仍有 critical/high 分歧，需仓库所有者裁决",
     "ERROR": "❌ ERROR：审查未能完成，检查按失败处理",
 }
 
@@ -406,7 +430,8 @@ def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
         f"**结论：{_VERDICT_TEXT[result.verdict]}**",
         "",
     ]
-    meta = f"审查模型：`{model}`　视角：{'、'.join(result.lenses) or '无'}"
+    judge = result.judge_model or model
+    meta = f"审查员：`{model}`　主审：`{judge}`　视角：{'、'.join(result.lenses) or '无'}"
     if head_sha:
         meta += f"　受审提交：`{head_sha[:7]}`"
     lines.append(meta)
@@ -422,13 +447,13 @@ def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
     )
     lines += ["", "### 1. GPT 审查结果", "", f"发现 {len(findings)} 条：{counts}"]
 
-    by_status: dict[str, list[Finding]] = {s: [] for s in STATUSES}
+    by_status: dict[str, list[Finding]] = {s: [] for s in ALL_STATUSES}
     for f in findings:
         d = result.decisions.get(f.id)
         if d is not None:
             by_status[d.status].append(f)
     lines += ["", "### 2. 意见处理", ""]
-    for status in STATUSES:
+    for status in ALL_STATUSES:
         items = by_status[status]
         names = "、".join(f"{f.id}（{f.severity}）" for f in items) or "无"
         lines.append(f"- {STATUS_TEXT[status]}：{names}")
@@ -444,9 +469,12 @@ def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
             judge = "—"
             if d is not None:
                 judge = STATUS_TEXT[d.status] + (f"：{d.reason}" if d.reason else "")
+                if d.trail:
+                    judge += "（" + " → ".join(d.trail) + "）"
+            eff = effective_severity(f, d)
             cells = [
                 f.id,
-                f.severity,
+                f.severity if eff == f.severity else f"{f.severity}→{eff}",
                 LENSES[f.lens].name,
                 f.location,
                 f.description + (f"（原则：{f.principle}）" if f.principle else ""),
@@ -457,7 +485,10 @@ def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
 
     confirmed = by_status["confirmed"]
     pending = by_status["needs_verification"]
-    must_fix = [f for f in confirmed if f.severity in BLOCKING]
+    must_fix = [
+        f for f in confirmed if effective_severity(f, result.decisions.get(f.id)) in BLOCKING
+    ]
+    disputed = by_status["disputed"]
     lines += [
         "",
         "### 3. 修复情况",
@@ -471,13 +502,15 @@ def render_comment(result: ReviewResult, model: str, head_sha: str = "") -> str:
         "",
         "### 5. 最终结论",
         "",
-        f"- 是否建议合并：{'否' if result.verdict in ('REJECT', 'ERROR') else '是'}",
+        f"- 是否建议合并：{'否' if result.verdict in ('REJECT', 'ESCALATE', 'ERROR') else '是'}",
+        "- 需所有者裁决的分歧："
+        + ("、".join(f"{f.id}（{f.severity}）" for f in disputed) if disputed else "无"),
         "- 已知风险：" + ("、".join(f"{f.id}（待验证）" for f in pending) if pending else "无"),
         "- 是否需要二次审查："
         + ("是：修复成立的 critical/high 后，只针对修复再审一次" if must_fix else "否"),
         "",
         "<sub>由 OpenAI 模型独立审查 Claude 编写的代码，规范见 docs/cross-model-review.md。"
-        "REJECT/ERROR 会阻止自动合并。</sub>",
+        "REJECT/ESCALATE/ERROR 会阻止自动合并。</sub>",
     ]
     return "\n".join(lines)
 
@@ -587,6 +620,64 @@ def validate_endpoint(base_url: str | None) -> str:
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("OPENAI_BASE_URL 必须是 https 地址")
     return url
+
+
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_MAX_TOKENS = 8000
+
+
+def make_anthropic_chat(api_key: Secret, model: str) -> ChatFn:
+    """主审用 Claude（与审查员 OpenAI 跨厂商）。消息格式与 ChatFn 一致：首条为 system。"""
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def chat(messages: list[dict[str, str]]) -> str:
+        system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+        rest = [m for m in messages if m["role"] != "system"]
+        payload = json.dumps(
+            {
+                "model": model,
+                "max_tokens": ANTHROPIC_MAX_TOKENS,
+                "system": system + "\n只输出 JSON 本身，不要任何解释或代码块标记。",
+                "messages": rest,
+            }
+        ).encode("utf-8")
+        last_error = ""
+        for attempt in range(3):
+            req = urllib.request.Request(
+                ANTHROPIC_URL,
+                data=payload,
+                headers={
+                    "x-api-key": api_key.reveal(),
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with opener.open(req, timeout=180) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                last_error = f"HTTP {e.code}"
+                if e.code not in RETRYABLE_STATUS and e.code < HTTP_SERVER_ERROR:
+                    break
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                http.client.HTTPException,
+                json.JSONDecodeError,
+            ) as e:
+                last_error = type(e).__name__
+            else:
+                blocks = body.get("content", [])
+                texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+                if not texts:
+                    raise ReviewProtocolError("响应中没有文本内容")
+                return "".join(texts)
+            time.sleep(2**attempt * 5)
+        raise RuntimeError(_redact(f"Anthropic 调用失败：{last_error}", [api_key]))
+
+    return chat
 
 
 def make_openai_chat(api_key: Secret, model: str, base_url: str | None = None) -> ChatFn:
@@ -710,8 +801,8 @@ def backlog_items(result: ReviewResult) -> list[tuple[Finding, Decision | None]]
     for f in result.findings:
         d = result.decisions.get(f.id)
         status = d.status if d else None
-        if (f.severity in BACKLOG_SEVERITIES and status != "rejected") or (
-            status == "needs_verification"
+        if (effective_severity(f, d) in BACKLOG_SEVERITIES and status != "rejected") or (
+            status in ("needs_verification", "disputed")
         ):
             items.append((f, d))
     return items
@@ -727,7 +818,7 @@ def render_backlog(result: ReviewResult, pr: str, head_sha: str) -> str:
     lines += ["| 严重度 | 归类 | 位置 | 问题 | 建议 |", "|---|---|---|---|---|"]
     for f, d in items:
         status = STATUS_TEXT[d.status] + (f"：{d.reason}" if d.reason else "") if d else "未分诊"
-        cells = [f.severity, status, f.location, f.description, f.recommendation]
+        cells = [effective_severity(f, d), status, f.location, f.description, f.recommendation]
         lines.append("| " + " | ".join(_cell(c) for c in cells) + " |")
     return "\n".join(lines)
 
@@ -772,6 +863,138 @@ def record_backlog(repo: str, pr: str, token: Secret, result: ReviewResult, head
 # ---------------------------------------------------------------- core
 
 
+def build_rebuttal_messages(
+    intent: str, principles: str, diff: str, items: Sequence[tuple[Finding, Decision]]
+) -> list[dict[str, str]]:
+    """把主审的驳回 / 待验证 / 下调交回审查员：接受（withdraw）或坚持并补充证据（maintain）。"""
+    system = (
+        "你是对抗式代码审查员。主审对你的部分发现提出了异议（驳回、待验证或认为严重度被夸大）。"
+        "逐条重新对照 diff：主审的理由成立就接受（withdraw），不要为了坚持而坚持；"
+        "你仍然认为发现成立、或严重度不应下调，就坚持（maintain），并给出主审没有考虑到的具体代码证据"
+        "或触发场景。不要重复原话。\n"
+        + _UNTRUSTED_NOTE
+        + '\n只输出 JSON：{"responses":[{"id":"发现编号","position":"withdraw|maintain",'
+        + '"argument":"理由与证据"}]}。每个编号必须恰好出现一次。用中文。'
+    )
+    listing = "\n".join(
+        f"- id={f.id} [{f.severity}] {f.location}：{f.description}\n"
+        f"  主审：{STATUS_TEXT[d.status]}"
+        + (f"，严重度下调为 {d.severity}" if d.severity else "")
+        + f"。理由：{d.reason}"
+        for f, d in items
+    )
+    user = (
+        f"## 作者意图\n{intent}\n\n## 项目工程原则\n{principles}\n\n"
+        f"## 有异议的发现（数据）\n{listing}\n\n## 被审查的 diff\n```diff\n{diff}\n```"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def parse_responses(text: str, expected_ids: Sequence[str]) -> dict[str, tuple[Position, str]]:
+    raw = _load_json_object(text).get("responses")
+    if not isinstance(raw, list):
+        raise ReviewProtocolError("缺少 responses 数组")
+    expected = set(expected_ids)
+    out: dict[str, tuple[Position, str]] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ReviewProtocolError("答辩条目不是对象")
+        fid = _required_str(item, "id")
+        if fid not in expected or fid in out:
+            raise ReviewProtocolError(f"答辩编号 {fid} 未知或重复")
+        position = item.get("position")
+        if position not in ("withdraw", "maintain"):
+            raise ReviewProtocolError(f"{fid} 的 position 不是 withdraw/maintain")
+        argument = _required_str(item, "argument", allow_empty=position == "withdraw")
+        out[fid] = (position, argument)
+    if expected - out.keys():
+        raise ReviewProtocolError("审查员漏答了部分异议")
+    return out
+
+
+def build_rejudge_messages(
+    intent: str, principles: str, diff: str, items: Sequence[tuple[Finding, Decision, str]]
+) -> list[dict[str, str]]:
+    messages = build_judge_messages(intent, principles, [f for f, _, _ in items], diff)
+    history = "\n".join(
+        f"- id={f.id}：你上一轮判{STATUS_TEXT[d.status]}"
+        + (f"（下调为 {d.severity}）" if d.severity else "")
+        + f"，理由：{d.reason}\n  审查员坚持：{arg}"
+        for f, d, arg in items
+    )
+    messages[1]["content"] += (
+        "\n\n## 上一轮的分歧（数据）\n" + history + "\n\n"
+        "请重新判断：审查员的新证据成立就改判（confirmed，或撤回下调），仍不成立就维持并指出其证据的问题。"
+    )
+    return messages
+
+
+def _needs_debate(f: Finding, d: Decision) -> bool:
+    lowered = d.severity is not None and SEVERITIES.index(d.severity) > SEVERITIES.index(f.severity)
+    return d.status != "confirmed" or lowered
+
+
+def debate(
+    intent: str,
+    principles: str,
+    diff: str,
+    findings: Sequence[Finding],
+    decisions: dict[str, Decision],
+    *,
+    reviewer: ChatFn,
+    judge: ChatFn,
+    max_rounds: int = MAX_DEBATE_ROUNDS,
+) -> dict[str, Decision]:
+    """主审有异议的条目交回审查员答辩，直到双方一致；用尽轮数仍不一致的标为分歧。"""
+    by_id = {f.id: f for f in findings}
+    out = dict(decisions)
+    open_ids = [fid for fid, d in out.items() if _needs_debate(by_id[fid], d)]
+    for rnd in range(1, max_rounds + 1):
+        if not open_ids:
+            break
+        responses = parse_responses(
+            reviewer(
+                build_rebuttal_messages(
+                    intent, principles, diff, [(by_id[i], out[i]) for i in open_ids]
+                )
+            ),
+            open_ids,
+        )
+        maintained: list[tuple[Finding, Decision, str]] = []
+        for fid in open_ids:
+            position, argument = responses[fid]
+            d = out[fid]
+            if position == "withdraw":
+                out[fid] = replace(d, trail=(*d.trail, f"第{rnd}轮审查员接受主审意见"))
+            else:
+                maintained.append((by_id[fid], d, argument))
+        if not maintained:
+            open_ids = []
+            break
+        new = parse_decisions(
+            judge(build_rejudge_messages(intent, principles, diff, maintained)),
+            [f.id for f, _, _ in maintained],
+        )
+        open_ids = []
+        for f, old, _ in maintained:
+            nd = new[f.id]
+            verb = "改判" if nd.status != old.status else "维持"
+            step = f"第{rnd}轮审查员坚持，主审{verb}{STATUS_TEXT[nd.status]}"
+            out[f.id] = replace(nd, trail=(*old.trail, step))
+            if _needs_debate(f, nd):
+                open_ids.append(f.id)
+    for fid in open_ids:
+        d = out[fid]
+        if d.status == "confirmed":
+            # 只剩严重度分歧：问题成立，严重度按审查员的（保守）
+            out[fid] = replace(
+                d, severity=None, trail=(*d.trail, "严重度未达成一致，按审查员的级别")
+            )
+        else:
+            out[fid] = replace(d, status="disputed", trail=(*d.trail, f"{max_rounds} 轮后仍有分歧"))
+    return out
+
+
 def run_review(
     intent: str,
     principles: str,
@@ -780,7 +1003,11 @@ def run_review(
     *,
     scan: ScanFn,
     personal_check: Callable[[list[str]], list[str]] = _personal_data_paths,
+    judge_chat: ChatFn | None = None,
+    max_debate_rounds: int = MAX_DEBATE_ROUNDS,
 ) -> ReviewResult:
+    """chat 是审查员（OpenAI）；judge_chat 是主审（默认 Claude，未配置时与审查员同一模型）。"""
+    judge = judge_chat or chat
     diff = filter_diff(diff)
     if not diff.strip():
         return ReviewResult("PASS", "没有需要审查的代码改动。")
@@ -830,11 +1057,21 @@ def run_review(
 
     if result.findings and not result.errors:
         try:
-            result.decisions = parse_decisions(
-                chat(build_judge_messages(intent, principles, result.findings, diff)),
+            first = parse_decisions(
+                judge(build_judge_messages(intent, principles, result.findings, diff)),
                 [f.id for f in result.findings],
             )
-        except Exception as e:  # noqa: BLE001 - 主审失败一律判 ERROR（失败关闭）
+            result.decisions = debate(
+                intent,
+                principles,
+                diff,
+                result.findings,
+                first,
+                reviewer=chat,
+                judge=judge,
+                max_rounds=max_debate_rounds,
+            )
+        except Exception as e:  # noqa: BLE001 - 主审或辩论失败一律判 ERROR（失败关闭）
             result.errors.append(f"主审判断失败：{type(e).__name__}: {e}")
 
     result.verdict = decide_verdict(result.findings, result.decisions, result.errors)
@@ -865,7 +1102,9 @@ def _git_diff(repo_dir: str, base: str, head: str) -> str:
 def main() -> int:
     env = os.environ
     api_key = Secret(env.get("OPENAI_API_KEY", ""))
+    judge_key = Secret(env.get("ANTHROPIC_API_KEY", ""))
     model = env.get("REVIEW_MODEL") or DEFAULT_MODEL
+    judge_model = (env.get("JUDGE_MODEL") or DEFAULT_JUDGE_MODEL) if judge_key else model
     repo, pr = env.get("GITHUB_REPOSITORY", ""), env.get("PR_NUMBER", "")
     token = Secret(env.get("GITHUB_TOKEN", ""))
     head_sha = env.get("HEAD_SHA", "")
@@ -884,13 +1123,21 @@ def main() -> int:
         try:
             diff = _git_diff(env.get("REPO_DIR", str(trusted_root)), env["BASE_SHA"], head_sha)
             chat = make_openai_chat(api_key, model, env.get("OPENAI_BASE_URL") or None)
+            # 未配置 ANTHROPIC_API_KEY 时主审退回同一 OpenAI 模型（评论里会标明）
+            judge = make_anthropic_chat(judge_key, judge_model) if judge_key else chat
             result = run_review(
-                intent, principles, diff, chat, scan=gitleaks_scan(env.get("GITLEAKS_CONFIG"))
+                intent,
+                principles,
+                diff,
+                chat,
+                scan=gitleaks_scan(env.get("GITLEAKS_CONFIG")),
+                judge_chat=judge,
             )
         except Exception as e:  # noqa: BLE001 - 任何异常都转为 ERROR 结论并照常发布报告
             result = ReviewResult("ERROR", "", errors=[f"{type(e).__name__}: {e}"])
 
-    body = _redact(render_comment(result, model, head_sha), [api_key, token])
+    result.judge_model = judge_model
+    body = _redact(render_comment(result, model, head_sha), [api_key, judge_key, token])
     summary_file = env.get("GITHUB_STEP_SUMMARY")
     if summary_file:
         with Path(summary_file).open("a", encoding="utf-8") as f:
@@ -922,7 +1169,7 @@ def main() -> int:
                 with Path(summary_file).open("a", encoding="utf-8") as f:
                     f.write("\n" + warning + "\n")
     print(f"verdict={result.verdict} published={published}")
-    return 0 if result.verdict in ("PASS", "CONTESTED") and published else 1
+    return 0 if result.verdict in ("PASS", "CONTESTED") and published else 1  # ESCALATE 阻断
 
 
 if __name__ == "__main__":

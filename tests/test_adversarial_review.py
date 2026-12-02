@@ -714,3 +714,175 @@ def test_record_backlog_noop_when_nothing_to_record(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(ar, "_github", lambda _t: fake)
     ar.record_backlog("o/r", "12", ar.Secret("t"), ar.ReviewResult("PASS", ""), "abcdef1")
     assert fake.writes == []
+
+
+# ---------------------------------------------------------------- 主审驳回与辩论
+
+
+class _Debate:
+    """按提示词路由的假模型：审查员报一条发现；主审、答辩按脚本回答。"""
+
+    def __init__(
+        self,
+        first: dict[str, str],
+        rebuttals: list[str],
+        rejudges: list[dict[str, str]],
+        severity: str = "high",
+    ) -> None:
+        self.first, self.rebuttals, self.rejudges = first, list(rebuttals), list(rejudges)
+        self.severity = severity
+        self.calls: list[str] = []
+
+    def __call__(self, messages: list[dict[str, str]]) -> str:
+        system = messages[0]["content"]
+        if "提出了异议" in system:
+            self.calls.append("rebuttal")
+            pos = self.rebuttals.pop(0)
+            return json.dumps(
+                {"responses": [{"id": "S1", "position": pos, "argument": "第 2 行没有校验"}]}
+            )
+        if "你是主审" in system:
+            if "上一轮的分歧" in messages[1]["content"]:
+                self.calls.append("rejudge")
+                return json.dumps({"decisions": [{"id": "S1", **self.rejudges.pop(0)}]})
+            self.calls.append("judge")
+            return json.dumps({"decisions": [{"id": "S1", **self.first}]})
+        self.calls.append("review")
+        finding = {
+            "severity": self.severity,
+            "location": "src/a.py:2",
+            "description": "问题",
+            "recommendation": "修",
+        }
+        return json.dumps({"findings": [finding]})
+
+
+def _debate_run(fake: _Debate, rounds: int = 3) -> object:
+    return ar.run_review(
+        "意图",
+        "原则",
+        _file_diff("src/a.py", 3),
+        fake,
+        scan=_ok_scan,
+        personal_check=_no_personal,
+        max_debate_rounds=rounds,
+    )
+
+
+def _sole(result: object) -> object:
+    assert len(result.findings) == 1  # type: ignore[attr-defined]
+    fid = result.findings[0].id  # type: ignore[attr-defined]
+    return result.decisions[fid]  # type: ignore[attr-defined]
+
+
+def _rejected() -> dict[str, str]:
+    return {"status": "rejected", "reason": "第 3 行已有校验"}
+
+
+def test_judge_rejection_accepted_by_reviewer_is_agreement() -> None:
+    fake = _Debate(_rejected(), ["withdraw"], [])
+    result = _debate_run(fake)
+    assert result.verdict == "CONTESTED"  # type: ignore[attr-defined]
+    assert _sole(result).status == "rejected"  # type: ignore[attr-defined]
+    assert fake.calls.count("rebuttal") == 1
+
+
+def test_reviewer_rebuttal_can_flip_judge() -> None:
+    fake = _Debate(_rejected(), ["maintain"], [{"status": "confirmed", "reason": "反证不成立"}])
+    result = _debate_run(fake)
+    assert result.verdict == "REJECT"  # type: ignore[attr-defined]
+    assert "改判" in " ".join(_sole(result).trail)  # type: ignore[attr-defined]
+
+
+def test_unresolved_blocking_dispute_escalates_after_max_rounds() -> None:
+    fake = _Debate(_rejected(), ["maintain"] * 2, [_rejected()] * 2)
+    result = _debate_run(fake, rounds=2)
+    assert result.verdict == "ESCALATE"  # type: ignore[attr-defined]
+    assert _sole(result).status == "disputed"  # type: ignore[attr-defined]
+    assert fake.calls.count("rebuttal") == 2  # 有上限，不无限循环
+    assert [f.id for f, _ in ar.backlog_items(result)] == ["S1"]  # type: ignore[arg-type]
+    body = ar.render_comment(result, "m")  # type: ignore[arg-type]
+    assert "需所有者裁决的分歧：S1" in body
+
+
+def test_agreed_downgrade_unblocks() -> None:
+    first = {"status": "confirmed", "reason": "成立但影响有限", "severity": "medium"}
+    result = _debate_run(_Debate(first, ["withdraw"], []))
+    assert result.verdict == "PASS"  # type: ignore[attr-defined]
+    assert "high→medium" in ar.render_comment(result, "m")  # type: ignore[arg-type]
+
+
+def test_disputed_downgrade_keeps_reviewer_severity() -> None:
+    first = {"status": "confirmed", "reason": "影响有限", "severity": "medium"}
+    fake = _Debate(first, ["maintain"], [first])
+    result = _debate_run(fake, rounds=1)
+    assert result.verdict == "REJECT"  # type: ignore[attr-defined]
+    assert _sole(result).severity is None  # type: ignore[attr-defined]
+
+
+def test_confirmed_needs_no_debate() -> None:
+    fake = _Debate({"status": "confirmed", "reason": ""}, [], [])
+    _debate_run(fake)
+    assert "rebuttal" not in fake.calls
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        [],
+        [{"id": "S1", "position": "maybe", "argument": "x"}],
+        [{"id": "S1", "position": "maintain", "argument": ""}],  # 坚持必须给理由
+        [{"id": "X9", "position": "withdraw", "argument": ""}],
+    ],
+)
+def test_parse_responses_rejects_bad_output(responses: list[dict[str, str]]) -> None:
+    with pytest.raises(ar.ReviewProtocolError):
+        ar.parse_responses(json.dumps({"responses": responses}), ["S1"])
+
+
+def test_judge_severity_must_be_known() -> None:
+    bad = {"decisions": [{"id": "S1", "status": "confirmed", "reason": "", "severity": "huge"}]}
+    with pytest.raises(ar.ReviewProtocolError):
+        ar.parse_decisions(json.dumps(bad), ["S1"])
+
+
+class _Resp:
+    def __init__(self, body: dict[str, object]) -> None:
+        self._b = json.dumps(body).encode("utf-8")
+
+    def __enter__(self) -> "_Resp":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._b
+
+
+def test_anthropic_chat_sends_system_separately(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, object]] = []
+
+    class _Opener:
+        def open(self, req: object, timeout: float) -> _Resp:
+            sent.append(json.loads(req.data))  # type: ignore[attr-defined]
+            assert req.get_header("X-api-key") == "k"  # type: ignore[attr-defined]
+            return _Resp({"content": [{"type": "text", "text": '{"decisions": []}'}]})
+
+    monkeypatch.setattr(ar.urllib.request, "build_opener", lambda *_: _Opener())
+    chat = ar.make_anthropic_chat(ar.Secret("k"), "claude-x")
+    out = chat([{"role": "system", "content": "S"}, {"role": "user", "content": "U"}])
+    assert out == '{"decisions": []}'
+    assert sent[0]["messages"] == [{"role": "user", "content": "U"}]
+    assert str(sent[0]["system"]).startswith("S")
+
+
+def test_anthropic_chat_failure_is_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Opener:
+        def open(self, req: object, timeout: float) -> _Resp:
+            raise ar.urllib.error.HTTPError("u", 401, "no", {}, None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ar.urllib.request, "build_opener", lambda *_: _Opener())
+    with pytest.raises(RuntimeError) as e:
+        ar.make_anthropic_chat(ar.Secret("sk-ant-secret"), "m")([{"role": "user", "content": "U"}])
+    assert "sk-ant-secret" not in str(e.value)
