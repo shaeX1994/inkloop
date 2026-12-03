@@ -1,6 +1,6 @@
 # AGENTS.md
 
-给在本仓库工作的 AI 编码 agent（Claude Code、Codex、Cursor、Gemini CLI 等）的项目说明。
+给在本仓库工作的 AI 编码 agent（Codex、Claude Code、Cursor、Gemini CLI 等）的项目说明。
 人类贡献者也适用。决策的来龙去脉见 [`docs/decisions.md`](docs/decisions.md)，
 工程原则见 [`docs/principles.md`](docs/principles.md)。
 
@@ -15,9 +15,10 @@ inkloop：AI 内容生产 agent 框架。流程：
 
 ## 技术栈
 
-Python ≥ 3.11，uv 管理依赖。LangGraph 编排（审稿用 `interrupt` 暂停，SQLite 检查点恢复），
-官方 `google-genai` SDK 外包一层自有接口，FastAPI + APScheduler 常驻服务，SQLite 存储，
-飞书 `lark-oapi`（事件与卡片回调走长连接，无需公网 IP），pydantic 做配置与边界校验。
+当前 MVP 用 Python ≥ 3.11、uv、pydantic、本地 JSON 检查点和标准库 HTTP 客户端。
+目标架构是 LangGraph 编排（审稿用 `interrupt` 暂停，SQLite 检查点恢复）、
+官方 `google-genai` SDK 外包一层自有接口、FastAPI + APScheduler 常驻服务、SQLite 存储、
+飞书 `lark-oapi` 长连接（无需公网 IP）。尚未实现的组件不能作为现有能力承诺。
 
 ## 常用命令
 
@@ -44,10 +45,12 @@ uv run inkloop doctor         # 自检配置（不输出密钥）
 
 - 不直接推 main。分支命名 `feat/…`、`fix/…`、`ci/…`、`docs/…`，一个 PR 只做一件事。
 - 合并 main 的必要条件：ruff、mypy、pytest（Linux + Windows）、gitleaks + 个人数据守卫、CodeQL、
-  CodeRabbit approve、OpenAI 跨模型对抗审查（`adversarial-review`）。全部通过后自动 squash 合并。
-- 开 PR 后启用自动合并；CodeRabbit 或对抗审查提出的问题修复后再推送，不要用
+  一位独立审查者批准、所有审查讨论已解决。CodeRabbit 符合风险阈值时自动批准；超过阈值时
+  由其他独立审查者批准，PR 作者不能自批。全部通过后自动 squash 合并。
+- 开 PR 后启用自动合并；CodeRabbit 提出的问题修复后再推送，不要用
   `@coderabbitai approve` 绕过审查。
-- 被审查判为高风险、转人工审批的 PR，通知仓库所有者处理。
+- 编码 agent 提交前检查完整 diff 和验证结果；审查发现的缺陷写成回归测试。
+- CodeRabbit 不自动批准、需要独立审批的 PR，通知仓库所有者处理。
 - commit message 用中文，说明"为什么"。
 
 ## 经验沉淀（每次合并后）
@@ -68,8 +71,9 @@ uv run inkloop doctor         # 自检配置（不输出密钥）
   （`40164` → 飞书告警附新 IP → 任务保持"已定稿"并每小时重试），可选 `wechat.proxy` 固定出口。
 - 每天 03:00 写一篇，不等前一篇审完；待审积压超过 `max_pending_review`（默认 3）时暂停并提醒。
 - 选题状态：待写 → 写作中 → 待审 → 修改中 → 已定稿 → 已存草稿 / 废弃。选题时加锁防重复。
-- 封面在标题审核通过后自动生成：思源宋体 + 标题短语，2.35:1。正文图片由用户在审稿时提供，
-  稿件中用 `【配图：描述】` 占位。
+- 人工审稿完成并明确通过后，才生成封面并存入公众号草稿箱。排版位于审稿通过与存草稿之间，
+  后续再实现；正文图片由用户在审稿时提供，稿件中用 `【配图：描述】` 占位。
+- 封面使用思源宋体 + 标题短语，比例 2.35:1。
 
 ## 路线图
 
@@ -77,12 +81,12 @@ uv run inkloop doctor         # 自检配置（不输出密钥）
 |---|---|---|
 | 0 | 微信草稿/素材接口对个人号的可用性实测 | 待办 |
 | 1 | 仓库骨架、密钥安全层、CI | 完成 |
-| 1.5 | 审查卡口：CodeRabbit、CodeQL、OpenAI 对抗审查、自动合并；审查经验沉淀 | 进行中 |
+| 1.5 | 审查卡口：CodeRabbit、CodeQL、自动合并；审查经验沉淀 | 进行中 |
 | 2 | 数据层与选题状态机 | 待办 |
 | 3 | 飞书选题库同步、自动补充选题、语义去重 | 待办 |
 | 4 | 写作循环：检索 → 提纲 → 初稿 → 三视角自评 → 去 AI 味 → 修改 | 待办 |
-| 5 | 人工审稿与风格沉淀（reflect / meditate） | 待办 |
-| 6 | 封面、排版、存草稿 | 待办 |
+| 5 | 人工审稿闸门、按意见修改与风格沉淀（reflect / meditate） | CLI 手动审稿闸门在 PR #8；飞书交互与风格沉淀待办 |
+| 6 | 审稿通过后生成封面、排版、存草稿（排版后续补充） | PR #8 部分实现；排版待办 |
 | 7 | 加固：调度、告警、成本统计、备份、端到端测试 | 待办 |
 
 完成一步后更新此表。
