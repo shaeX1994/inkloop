@@ -1,6 +1,6 @@
 # 工程原则
 
-inkloop 的代码审查（CodeRabbit、跨模型对抗审查）和日常开发都以这份原则为准。
+inkloop 的代码审查（CodeRabbit、开发 agent 自查）和日常开发都以这份原则为准。
 审查意见应尽量指明违反了哪一条。
 
 > 第 1–7 条改编自 Lauren Tan 的 [brainmaxxing](https://github.com/poteto/brainmaxxing)
