@@ -34,7 +34,10 @@ def _version(name: str) -> tuple[float, bool]:
 def _is_tool_error(body: str) -> bool:
     """只有明确是联网检索工具不被支持的 400 才降级，其他 400 照常报错。"""
     low = body.lower()
-    return "google_search" in low or "tool" in low
+    unsupported = ("not supported", "unsupported", "unknown name", "unrecognized")
+    return ("google_search" in low and any(s in low for s in unsupported)) or any(
+        s in low for s in ("tool not supported", "tools not supported", "unsupported tool")
+    )
 
 
 class GeminiWriter:
@@ -60,7 +63,7 @@ class GeminiWriter:
     def _pick_fallback_model(self) -> str | None:
         """配置的模型不存在时，从账号可用模型中挑一个 pro 级写作模型。"""
         data = request_json(
-            f"{self._base}/models?pageSize=200", method="GET", headers=self._headers()
+            f"{self._base}/models?pageSize=200", method="GET", headers=self._headers(), timeout=30
         )
         names = [
             str(m.get("name", "")).removeprefix("models/")
@@ -77,7 +80,7 @@ class GeminiWriter:
             data = self._call(prompt)
         except HttpError as e:
             if e.status == HTTP_BAD_REQUEST and self._grounding and _is_tool_error(e.body):
-                log.warning("Gemini 不接受联网检索参数，改为不联网重试：%s", e.body[:120])
+                log.warning("Gemini 不接受联网检索参数，改为不联网重试")
                 self._grounding = False
                 data = self._call(prompt)
             elif e.status == HTTP_NOT_FOUND:
@@ -95,10 +98,8 @@ class GeminiWriter:
             parts = data["candidates"][0]["content"]["parts"]
             text = "".join(str(p.get("text", "")) for p in parts)
         except (KeyError, IndexError, TypeError):
-            # candidates 可能是空列表（被安全策略拦截时），不能直接取 [0]
-            first = (data.get("candidates") or [{}])[0]
-            reason = data.get("promptFeedback") or first.get("finishReason")
-            raise LLMError(f"Gemini 没有返回正文（{reason}）") from None
+            # 响应中的原因可能包含外部文本，不写入异常或日志。
+            raise LLMError("Gemini 没有返回正文") from None
         if not text.strip():
             raise LLMError("Gemini 返回了空文本")
         return text

@@ -14,6 +14,14 @@ class LLMError(RuntimeError):
     """模型调用成功但结果不可用（空文本、格式不对、模型不存在等）。"""
 
 
+class DefiniteWriteFailure(RuntimeError):
+    """远端明确拒绝写入；可安全清除提交中的标记并在问题修复后重试。"""
+
+    def __init__(self, message: str, error_code: int | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
 class Writer(Protocol):
     """写作模型：输入提示词，输出纯文本。"""
 
@@ -31,6 +39,6 @@ class Publisher(Protocol):
 
     def upload_image(self, path: Path) -> str: ...
     def add_draft(self, article: dict[str, Any]) -> str: ...
-    def find_draft(self, title: str) -> str | None:
-        """在最近的草稿里按标题查找，返回 media_id。用于提交结果未知时对账。"""
+    def find_draft(self, title: str, thumb_media_id: str) -> str | None:
+        """分页按标题与本次封面素材核对，返回唯一匹配的草稿。"""
         ...

@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from PIL import ImageFont
+from pydantic import SecretStr
 
 from inkloop import cli
 from inkloop.adapters import http, llm, wechat
@@ -26,12 +27,16 @@ def workspace_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     secrets.touch(mode=0o600)
     secrets.write_text(
         '[gemini]\napi_key = "g-key"\n[openai]\napi_key = "o-key"\n'
-        '[wechat]\napp_id = "wx1"\napp_secret = "w-secret"\n',
+        '[wechat]\napp_id = "wx1"\napp_secret = "w-secret"\n'
+        '[feishu]\napp_id = "cli-test"\napp_secret = "f-secret"\n',
         encoding="utf-8",
     )
     ws = tmp_path / "ws"
     ws.mkdir()
-    (ws / "settings.toml").write_text('[gemini]\nwriter_model = "gemini-x"\n', encoding="utf-8")
+    (ws / "settings.toml").write_text(
+        '[gemini]\nwriter_model = "gemini-x"\n[feishu]\nalert_receive_id = "oc_test"\n',
+        encoding="utf-8",
+    )
     monkeypatch.setenv("INKLOOP_SECRETS_FILE", str(secrets))
     monkeypatch.setenv("INKLOOP_WORKSPACE", str(ws))
     return ws
@@ -47,10 +52,14 @@ def test_daily_wires_clients_and_maps_status(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(cli, "run_daily", fake_run)
     assert cli.main(["daily"]) == 0
     assert seen["max_rounds"] == 2  # 每日任务封顶 2 轮自评改写
-    assert seen["publisher"] is not None
+    assert seen["max_pending_review"] == 3
+    assert "publisher" not in seen  # 模型自评后必须等待人工审稿
 
 
-@pytest.mark.parametrize(("status", "rc"), [("failed", 2), ("already_done", 0)])
+@pytest.mark.parametrize(
+    ("status", "rc"),
+    [("failed", 2), ("already_done", 0), ("awaiting_review", 0), ("review_backlog", 0)],
+)
 def test_daily_exit_codes(monkeypatch: pytest.MonkeyPatch, status: str, rc: int) -> None:
     monkeypatch.setattr(cli, "run_daily", lambda *a, **k: DailyResult(status, "m"))
     assert cli.main(["daily"]) == rc
@@ -255,7 +264,7 @@ def _client(monkeypatch: pytest.MonkeyPatch, responses: dict[str, Any]) -> Any:
 
     monkeypatch.setattr(wechat, "request_json", fake)
     c = wechat.WeChatClient("wx", llm.SecretStr("s"))
-    c._token = "t"
+    c._token = SecretStr("t")
     return c, calls
 
 
@@ -270,14 +279,18 @@ def test_draft_count_uses_get_and_requires_total(monkeypatch: pytest.MonkeyPatch
 
 def test_find_draft_matches_title(monkeypatch: pytest.MonkeyPatch) -> None:
     items = {
+        "total_count": 2,
         "item": [
             {"media_id": "m1", "content": {"news_item": [{"title": "别的"}]}},
-            {"media_id": "m2", "content": {"news_item": [{"title": "芒市"}]}},
-        ]
+            {
+                "media_id": "m2",
+                "content": {"news_item": [{"title": "芒市", "thumb_media_id": "thumb-2"}]},
+            },
+        ],
     }
     c, _ = _client(monkeypatch, {"draft/batchget": items})
-    assert c.find_draft("芒市") == "m2"
-    assert c.find_draft("没有") is None
+    assert c.find_draft("芒市", "thumb-2") == "m2"
+    assert c.find_draft("芒市", "别的封面") is None
 
 
 # ---------------------------------------------------------------- preflight

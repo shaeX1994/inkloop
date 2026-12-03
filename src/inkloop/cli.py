@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from inkloop import __version__
+from inkloop.adapters.feishu import FeishuNotifier, public_ip
 from inkloop.adapters.llm import GeminiWriter, OpenAIJudge
 from inkloop.adapters.wechat import WeChatClient
 from inkloop.config import (
@@ -19,8 +26,19 @@ from inkloop.config import (
     secrets_path,
     workspace_path,
 )
+from inkloop.core.article import ArticleError, parse_article
 from inkloop.core.cover import find_songti
-from inkloop.core.daily import find_unfinished, next_topic, run_daily
+from inkloop.core.daily import (
+    DailyResult,
+    approve_review,
+    next_topic,
+    pending_review_count,
+    publish_approved,
+    resolve_draft,
+    resolve_upload,
+    retry_approved,
+    run_daily,
+)
 from inkloop.redaction import redact, setup_logging
 
 log = logging.getLogger("inkloop")
@@ -89,12 +107,12 @@ TASK_NAME = "inkloop-daily"
 
 
 def _check_schedule() -> tuple[bool, str]:
-    """Windows 上确认计划任务确实注册了（昨晚就是因为没注册而整晚没跑）。"""
+    """Windows 上确认计划任务已启用，且动作会运行 daily。"""
     if sys.platform != "win32":
         return True, "非 Windows，跳过计划任务检查"
     try:
         r = subprocess.run(  # noqa: S603 - 固定参数，不拼接外部输入
-            ["schtasks", "/query", "/tn", TASK_NAME],  # noqa: S607 - 系统自带命令
+            ["schtasks", "/query", "/tn", TASK_NAME, "/xml"],  # noqa: S607 - 系统自带命令
             capture_output=True,
             timeout=30,
             check=False,
@@ -103,7 +121,33 @@ def _check_schedule() -> tuple[bool, str]:
         return False, f"无法查询计划任务：{type(e).__name__}"
     if r.returncode != 0:
         return False, f"计划任务 {TASK_NAME} 不存在，夜里不会运行"
-    return True, f"计划任务 {TASK_NAME} 已注册"
+    return _validate_schedule_xml(r.stdout)
+
+
+def _validate_schedule_xml(raw: bytes) -> tuple[bool, str]:
+    try:
+        root = ET.fromstring(raw.decode("utf-8", errors="replace"))  # noqa: S314 - 本机 schtasks 输出
+    except (AttributeError, ET.ParseError):
+        return False, f"无法解析计划任务 {TASK_NAME} 的定义"
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    if root.findtext("t:Settings/t:Enabled", "true", ns).lower() == "false":
+        return False, f"计划任务 {TASK_NAME} 已禁用"
+    triggers = root.findall("t:Triggers/*", ns)
+    if not triggers or all(
+        t.findtext("t:Enabled", "true", ns).lower() == "false" for t in triggers
+    ):
+        return False, f"计划任务 {TASK_NAME} 没有启用的触发器"
+    actions = root.findall("t:Actions/t:Exec", ns)
+    if not any(
+        re.search(
+            r"\binkloop\b.*\bdaily\b",
+            f"{a.findtext('t:Command', '', ns)} {a.findtext('t:Arguments', '', ns)}",
+            re.IGNORECASE,
+        )
+        for a in actions
+    ):
+        return False, f"计划任务 {TASK_NAME} 的动作不是 inkloop daily"
+    return True, f"计划任务 {TASK_NAME} 已启用"
 
 
 def cmd_preflight(_: argparse.Namespace) -> int:
@@ -118,6 +162,20 @@ def cmd_preflight(_: argparse.Namespace) -> int:
     checks.append(
         (not missing, "密钥段齐全" if not missing else f"缺少密钥段：{'、'.join(missing)}")
     )
+    if secrets.gemini is not None and secrets.openai is not None:
+        try:
+            GeminiWriter(
+                secrets.gemini.api_key, settings.gemini.writer_model, secrets.gemini.base_url
+            )
+            OpenAIJudge(
+                secrets.openai.api_key, settings.openai.judge_model, secrets.openai.base_url
+            )
+        except ValueError as e:
+            checks.append((False, f"模型接入配置：{e}"))
+        else:
+            checks.append((True, "模型接入地址格式有效（凭据与模型尚未探测）"))
+    alert_ready = secrets.feishu is not None and settings.feishu.alert_receive_id is not None
+    checks.append((alert_ready, "飞书告警目标已配置" if alert_ready else "飞书告警未配置"))
     client = _wechat_client(secrets, settings)
     if client is not None:
         try:
@@ -128,8 +186,16 @@ def cmd_preflight(_: argparse.Namespace) -> int:
         (find_songti() is not None, "找到宋体字体" if find_songti() else "没有中文宋体，封面会失败")
     )
     ws = workspace_path()
-    has_work = next_topic(ws / "topics.md") is not None or find_unfinished(ws / "out") is not None
-    checks.append((has_work, "有待写选题或未完成任务" if has_work else "topics.md 里没有待写选题"))
+    has_topic = next_topic(ws / "topics.md") is not None
+    checks.append((has_topic, "有待写选题" if has_topic else "topics.md 里没有待写选题"))
+    pending = pending_review_count(ws)
+    room = pending < settings.pipeline.max_pending_review
+    checks.append(
+        (
+            room,
+            f"待审稿 {pending} 篇，低于上限" if room else f"待审稿 {pending} 篇，已达积压上限",
+        )
+    )
     checks.append(_check_schedule())
     for ok, msg in checks:
         _out(f"[{'ok' if ok else 'x'}] {msg}")
@@ -142,6 +208,16 @@ def cmd_daily(_: argparse.Namespace) -> int:
         settings, secrets = load_settings(), load_secrets()
     except ConfigError as e:
         log.error("%s", e)  # noqa: TRY400 - ConfigError 已是可读提示，堆栈无用且可能更长
+        return 1
+    try:
+        retries = retry_approved(
+            workspace_path(), _wechat_client(secrets, settings), author=settings.wechat.author
+        )
+        retry_failed = False
+        for retry in retries:
+            retry_failed |= _report_publish_result(retry, settings, secrets) != 0
+    except Exception:
+        log.exception("重试已审核稿异常退出")
         return 1
     if secrets.gemini is None or secrets.openai is None:
         log.error("secrets.toml 需要 [gemini] 和 [openai] 两段")
@@ -161,19 +237,148 @@ def cmd_daily(_: argparse.Namespace) -> int:
             workspace_path(),
             writer=writer,
             judge=judge,
-            publisher=_wechat_client(secrets, settings),
             timezone=settings.schedule.timezone,
-            author=settings.wechat.author,
             max_rounds=min(settings.pipeline.max_self_revise_rounds, 2),
             min_gain=settings.pipeline.min_score_gain,
+            max_pending_review=settings.pipeline.max_pending_review,
         )
     except Exception:
         log.exception("每日任务异常退出")
         return 1
-    ok = {"done", "already_done", "no_topic", "busy"}
+    ok = {"done", "already_done", "awaiting_review", "review_backlog", "no_topic", "busy"}
     level = logging.INFO if result.status in ok else logging.ERROR
     log.log(level, "[%s] %s", result.status, result.message)
+    if result.status == "review_backlog":
+        _alert_review_backlog(settings, secrets)
+    return 0 if level == logging.INFO and not retry_failed else 2
+
+
+def _store_approved(day: str) -> int:
+    try:
+        settings, secrets = load_settings(), load_secrets()
+        result = publish_approved(
+            workspace_path(), day, _wechat_client(secrets, settings), author=settings.wechat.author
+        )
+    except (ConfigError, ValueError) as e:
+        log.error("无法存入已审核稿：%s", e)  # noqa: TRY400 - 配置或输入错误只需可读提示
+        return 1
+    except Exception:
+        log.exception("存入已审核稿异常退出")
+        return 1
+    return _report_publish_result(result, settings, secrets)
+
+
+def _report_publish_result(result: DailyResult, settings: Settings, secrets: Secrets) -> int:
+    if result.status == "ip_unlisted":
+        _alert_ip_unlisted(settings, secrets)
+    level = logging.INFO if result.status in {"done", "already_done"} else logging.ERROR
+    log.log(level, "[%s] %s", result.status, result.message)
     return 0 if level == logging.INFO else 2
+
+
+def _alert_ip_unlisted(settings: Settings, secrets: Secrets) -> None:
+    """按公众号与公网 IP 去重；告警失败不把稿件标成已存草稿。"""
+    if secrets.wechat is None:
+        log.error("公众号 IP 白名单失效，但公众号配置缺失")
+        return
+    try:
+        try:
+            ip = public_ip(settings.wechat.proxy)
+        except Exception:
+            log.exception("无法获取当前公网 IP；仍尝试发送飞书告警")
+            ip = "未能自动查询"
+        _send_alert_once(
+            settings,
+            secrets,
+            marker_name=".wechat_ip_alert.json",
+            event_key=f"wechat-40164:{secrets.wechat.app_id}:{ip}",
+            message=(
+                "inkloop：公众号接口 IP 白名单失效（40164）。"
+                f"请将公网 IP {ip} 加入白名单；已审核稿保留待重试。"
+            ),
+        )
+    except Exception:
+        log.exception("飞书 IP 白名单告警发送失败")
+
+
+def _alert_review_backlog(settings: Settings, secrets: Secrets) -> None:
+    pending = pending_review_count(workspace_path())
+    today = datetime.now(ZoneInfo(settings.schedule.timezone)).date().isoformat()
+    try:
+        _send_alert_once(
+            settings,
+            secrets,
+            marker_name=".review_backlog_alert.json",
+            event_key=f"review-backlog:{today}:{pending}",
+            message=f"inkloop：待人工审稿已有 {pending} 篇，已暂停领取新选题；请审稿后恢复。",
+        )
+    except Exception:
+        log.exception("飞书待审积压告警发送失败")
+
+
+def _send_alert_once(
+    settings: Settings, secrets: Secrets, *, marker_name: str, event_key: str, message: str
+) -> None:
+    target = settings.feishu.alert_receive_id
+    if secrets.feishu is None or target is None:
+        raise ConfigError("飞书告警未配置")
+    marker = workspace_path() / "out" / marker_name
+    if marker.is_file():
+        try:
+            previous = json.loads(marker.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            previous = None
+        if isinstance(previous, dict) and previous.get("event_key") == event_key:
+            return
+    notifier = FeishuNotifier(secrets.feishu.app_id, secrets.feishu.app_secret)
+    message_id = notifier.send_text(
+        target,
+        settings.feishu.alert_receive_id_type,
+        message,
+        event_key=event_key,
+    )
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    temp = marker.with_suffix(".tmp")
+    temp.write_text(
+        json.dumps({"event_key": event_key, "message_id": message_id}), encoding="utf-8"
+    )
+    temp.replace(marker)
+
+
+def cmd_review_approve(args: argparse.Namespace) -> int:
+    """明确批准人工修订稿，然后尝试存入公众号草稿箱。"""
+    try:
+        reviewed = parse_article(Path(args.file).read_text(encoding="utf-8"))
+        approve_review(workspace_path(), args.day, reviewed)
+    except (OSError, ValueError, ArticleError) as e:
+        log.error("无法批准审稿：%s", e)  # noqa: TRY400 - 输入错误只需可读提示
+        return 1
+    return _store_approved(args.day)
+
+
+def cmd_draft_retry(args: argparse.Namespace) -> int:
+    """仅重试已人工批准的稿件。"""
+    return _store_approved(args.day)
+
+
+def _resolve_pending(args: argparse.Namespace, *, upload: bool) -> int:
+    resolve = resolve_upload if upload else resolve_draft
+    kind = "封面素材" if upload else "公众号草稿"
+    try:
+        resolve(workspace_path(), args.day, args.media_id, confirmed_absent=args.confirmed_absent)
+    except (OSError, ValueError) as e:
+        log.error("%s对账失败：%s", kind, e)  # noqa: TRY400 - 输入错误只需可读提示
+        return 1
+    log.info("%s对账已记录；需要时运行 draft-retry", kind)
+    return 0
+
+
+def cmd_upload_resolve(args: argparse.Namespace) -> int:
+    return _resolve_pending(args, upload=True)
+
+
+def cmd_draft_resolve(args: argparse.Namespace) -> int:
+    return _resolve_pending(args, upload=False)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -184,9 +389,26 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", help="检查配置（不输出密钥）").set_defaults(func=cmd_doctor)
     sub.add_parser("wechat-check", help="检查公众号接口连通性").set_defaults(func=cmd_wechat_check)
     sub.add_parser("preflight", help="无人值守运行前的检查清单").set_defaults(func=cmd_preflight)
-    sub.add_parser("daily", help="写今天的文章并存入草稿箱（可重复执行）").set_defaults(
+    sub.add_parser("daily", help="写今天的文章并等待人工审稿（可重复执行）").set_defaults(
         func=cmd_daily
     )
+    approve = sub.add_parser("review-approve", help="批准人工审稿并存入草稿箱")
+    approve.add_argument("day", help="稿件日期，YYYY-MM-DD")
+    approve.add_argument("--file", required=True, help="人工修订稿文件")
+    approve.set_defaults(func=cmd_review_approve)
+    retry = sub.add_parser("draft-retry", help="重试存入已批准的稿件")
+    retry.add_argument("day", help="稿件日期，YYYY-MM-DD")
+    retry.set_defaults(func=cmd_draft_retry)
+    for name, func in (
+        ("upload-resolve", cmd_upload_resolve),
+        ("draft-resolve", cmd_draft_resolve),
+    ):
+        reconcile = sub.add_parser(name, help="人工核对远端结果并解除待确认状态")
+        reconcile.add_argument("day", help="稿件日期，YYYY-MM-DD")
+        choice = reconcile.add_mutually_exclusive_group(required=True)
+        choice.add_argument("--media-id", help="远端确实存在时记录其 media_id")
+        choice.add_argument("--confirmed-absent", action="store_true", help="已确认远端不存在")
+        reconcile.set_defaults(func=func)
     args = parser.parse_args(argv)
     rc: int = args.func(args)
     return rc

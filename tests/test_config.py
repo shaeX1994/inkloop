@@ -100,6 +100,36 @@ def test_non_utf8_file(tmp_path: Path) -> None:
         load_secrets(p)
 
 
+def _write_raw(dir_: Path, data: bytes) -> Path:
+    p = dir_ / "secrets.toml"
+    p.write_bytes(data)
+    p.chmod(0o600)
+    return p
+
+
+def test_utf8_bom_is_accepted(tmp_path: Path) -> None:
+    body = f'[gemini]\napi_key = "{SECRET}"\n'.encode()
+    s = load_secrets(_write_raw(tmp_path, b"\xef\xbb\xbf" + body))
+    assert s.gemini is not None
+    assert s.gemini.api_key.get_secret_value() == SECRET
+
+
+def test_utf16_file_gives_specific_hint(tmp_path: Path) -> None:
+    p = _write_raw(tmp_path, f'[gemini]\napi_key = "{SECRET}"\n'.encode("utf-16"))
+    with pytest.raises(ConfigError, match="UTF-16") as ei:
+        load_secrets(p)
+    assert SECRET not in str(ei.value)
+
+
+def test_syntax_error_reports_position_without_content(tmp_path: Path) -> None:
+    # 双引号里的 Windows 路径：\U 是非法转义
+    p = _write_raw(tmp_path, f'[gemini]\napi_key = "{SECRET}\\Uzzleak"\n'.encode())
+    with pytest.raises(ConfigError, match="第 2 行") as ei:
+        load_secrets(p)
+    assert SECRET not in str(ei.value)
+    assert "zzleak" not in str(ei.value)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows 依赖目录 ACL")
 def test_rejects_world_readable_secrets(tmp_path: Path) -> None:
     p = _write_secrets(tmp_path)

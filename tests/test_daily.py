@@ -8,8 +8,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from PIL import ImageFont
+from pydantic import SecretStr
 
-from inkloop.adapters.wechat import WeChatError, _check
+from inkloop.adapters import wechat as wechat_mod
+from inkloop.adapters.wechat import WeChatClient, WeChatError, WeChatUncertain, _check
 from inkloop.core import cover as cover_mod
 from inkloop.core.article import (
     DIMENSIONS,
@@ -21,7 +23,17 @@ from inkloop.core.article import (
     validate_feedback,
     write_and_refine,
 )
-from inkloop.core.daily import mark_topic_done, next_topic, run_daily, workspace_lock
+from inkloop.core.daily import (
+    approve_review,
+    mark_topic_done,
+    next_topic,
+    publish_approved,
+    resolve_draft,
+    resolve_upload,
+    retry_approved,
+    run_daily,
+    workspace_lock,
+)
 from inkloop.ports import LLMError
 
 BODY = "\n\n".join(["## 一碗撒撇", "我在芒市的早市上吃到撒撇。" * 80, "这是推测。" * 30])
@@ -73,9 +85,12 @@ class FakeJudge:
 
 
 class FakePublisher:
-    def __init__(self, fail: bool = False, existing: str | None = None) -> None:
+    def __init__(
+        self, fail: bool = False, existing: str | None = None, uncertain: bool = False
+    ) -> None:
         self.fail = fail
         self.existing = existing
+        self.uncertain = uncertain
         self.drafts: list[dict[str, Any]] = []
         self.uploads = 0
 
@@ -87,10 +102,14 @@ class FakePublisher:
     def add_draft(self, article: dict[str, Any]) -> str:
         if self.fail:
             raise WeChatError(48001, "api unauthorized", "draft/add")
+        if self.uncertain:
+            raise TimeoutError("响应丢失")
         self.drafts.append(article)
         return "draft-1"
 
-    def find_draft(self, title: str) -> str | None:
+    def find_draft(self, title: str, thumb_media_id: str) -> str | None:
+        assert title == "芒市人为什么爱吃苦？"
+        assert thumb_media_id == "thumb-1"
         return self.existing
 
 
@@ -109,9 +128,12 @@ def _state(ws: Path, day: str = "2026-12-02") -> dict[str, Any]:
 def _run(ws: Path, **kw: Any) -> Any:
     kw.setdefault("writer", FakeWriter())
     kw.setdefault("judge", FakeJudge([5]))
-    kw.setdefault("publisher", FakePublisher())
     kw.setdefault("now", NOW)
     return run_daily(ws, **kw)
+
+
+def _approve(ws: Path, day: str = "2026-12-02") -> None:
+    approve_review(ws, day, parse_article(RAW))
 
 
 # ---------------------------------------------------------------- 文章
@@ -177,6 +199,33 @@ def test_refine_reports_progress_and_marks_unreviewed() -> None:
     assert "candidate" in seen[0]
 
 
+def test_refine_resumes_pending_candidate_without_rewriting() -> None:
+    class DistinctWriter(FakeWriter):
+        def generate(self, prompt: str) -> str:
+            self.calls += 1
+            return RAW if self.calls == 1 else RAW.replace("芒市人为什么爱吃苦？", "第二版标题")
+
+    writer = DistinctWriter()
+    checkpoint: dict[str, Any] = {}
+
+    def stop_after_revision(progress: dict[str, Any]) -> None:
+        checkpoint.update(progress)
+        if progress.get("round") == 1 and progress.get("phase") == "judge":
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        write_and_refine(writer, FakeJudge([3, 5]), "芒市", "", on_progress=stop_after_revision)
+    assert writer.calls == 2
+    resumed_judge = FakeJudge([5])
+    draft = write_and_refine(
+        writer, resumed_judge, "芒市", "", checkpoint=checkpoint, on_progress=checkpoint.update
+    )
+    assert writer.calls == 2
+    assert resumed_judge.calls == 1
+    assert draft.article.title == "第二版标题"
+    assert [entry["round"] for entry in draft.history] == [0, 1]
+
+
 # ---------------------------------------------------------------- 选题
 
 
@@ -199,62 +248,199 @@ def test_mark_topic_by_text_survives_reorder(tmp_path: Path) -> None:
 
 def test_daily_end_to_end_and_idempotent(tmp_path: Path) -> None:
     ws, pub = _ws(tmp_path), FakePublisher()
-    r = _run(ws, publisher=pub)
-    assert r.status == "done", r.message
+    r = _run(ws)
+    assert r.status == "awaiting_review", r.message
+    assert pub.drafts == []
+    assert pub.uploads == 0
+    assert not (ws / "out/2026-12-02/cover.jpg").exists()
+    assert publish_approved(ws, "2026-12-02", pub).status == "failed"
+    _approve(ws)
+    assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert pub.drafts[0]["thumb_media_id"] == "thumb-1"
     assert (ws / "out/2026-12-02/cover.jpg").is_file()
     assert "- [x] 芒市" in (ws / "topics.md").read_text(encoding="utf-8")
-    again = _run(ws, publisher=pub)
+    again = _run(ws)
     assert again.status == "already_done"
+    assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert len(pub.drafts) == 1
-    assert not (ws / "out/.daily.lock").exists()
 
 
 def test_publish_failure_resumes_without_rewriting(tmp_path: Path) -> None:
     ws, w = _ws(tmp_path), FakeWriter()
-    r = _run(ws, writer=w, publisher=FakePublisher(fail=True))
+    assert _run(ws, writer=w).status == "awaiting_review"
+    _approve(ws)
+    r = publish_approved(ws, "2026-12-02", FakePublisher(fail=True))
     assert r.status == "failed"
     assert "48001" in r.message
     assert _state(ws)["thumb_media_id"] == "thumb-1"
     assert (ws / "out/2026-12-02/article.html").is_file()
     pub = FakePublisher()
-    r2 = _run(ws, writer=w, publisher=pub, now=TOMORROW)
-    assert r2.status == "done"  # 跨过零点也恢复原任务
+    r2 = publish_approved(ws, "2026-12-02", pub)
+    assert r2.status == "done"
     assert w.calls == 1
+    assert _run(ws, writer=w, now=TOMORROW).status == "awaiting_review"
+    assert w.calls == 2
     assert pub.uploads == 0
-    assert not (ws / "out/2026-12-03").exists()
+    assert (ws / "out/2026-12-03").exists()
 
 
 def test_unknown_draft_result_is_reconciled_not_resubmitted(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
-    _run(ws, publisher=FakePublisher(fail=True))
+    _run(ws)
+    _approve(ws)
+    assert publish_approved(ws, "2026-12-02", FakePublisher(uncertain=True)).status == (
+        "needs_reconciliation"
+    )
     assert _state(ws)["draft_pending"] is True  # 提交前已记下「提交中」
     pub = FakePublisher(existing="draft-found")
-    assert _run(ws, publisher=pub).status == "done"
+    assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert pub.drafts == []
     assert _state(ws)["draft_media_id"] == "draft-found"
 
 
+def test_unknown_draft_not_found_requires_reconciliation(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    publish_approved(ws, "2026-12-02", FakePublisher(uncertain=True))
+    pub = FakePublisher()
+    assert publish_approved(ws, "2026-12-02", pub).status == "needs_reconciliation"
+    assert pub.drafts == []
+
+
+def test_manual_draft_reconciliation_allows_safe_completion(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    publish_approved(ws, "2026-12-02", FakePublisher(uncertain=True))
+    resolve_draft(ws, "2026-12-02", "draft-found")
+    pub = FakePublisher()
+    assert publish_approved(ws, "2026-12-02", pub).status == "done"
+    assert pub.drafts == []
+    assert _state(ws)["draft_media_id"] == "draft-found"
+
+
+def test_unknown_image_upload_needs_manual_reconciliation(tmp_path: Path) -> None:
+    class LostImage(FakePublisher):
+        def upload_image(self, path: Path) -> str:
+            raise TimeoutError("响应丢失")
+
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    assert publish_approved(ws, "2026-12-02", LostImage()).status == "needs_reconciliation"
+    pub = FakePublisher()
+    assert publish_approved(ws, "2026-12-02", pub).status == "needs_reconciliation"
+    assert pub.uploads == 0
+    resolve_upload(ws, "2026-12-02", "thumb-1")
+    assert publish_approved(ws, "2026-12-02", pub).status == "done"
+    assert pub.uploads == 0
+
+
 def test_judge_failure_keeps_draft_and_retries_only_review(tmp_path: Path) -> None:
     ws, w, pub = _ws(tmp_path), FakeWriter(), FakePublisher()
-    r = _run(ws, writer=w, judge=FakeJudge([5], fail_first=1), publisher=pub)
+    r = _run(ws, writer=w, judge=FakeJudge([5], fail_first=1))
     assert r.status == "failed"
-    assert pub.drafts == []  # 没评审过的稿不进草稿箱
-    assert _run(ws, writer=w, publisher=pub).status == "done"
+    assert pub.drafts == []
+    assert _run(ws, writer=w).status == "awaiting_review"
     assert w.calls == 1  # 只补评审，不重写初稿
 
 
 def test_missing_mark_is_completed_on_rerun(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     _run(ws)
+    _approve(ws)
+    assert publish_approved(ws, "2026-12-02", FakePublisher()).status == "done"
     state = _state(ws)
     state["topic_marked"] = False  # 模拟上次在核销前退出
     (ws / "out/2026-12-02/state.json").write_text(json.dumps(state), encoding="utf-8")
-    (ws / "topics.md").write_text("- [ ] 芒市｜从一样傣味小吃切入\n", encoding="utf-8")
     pub = FakePublisher()
-    assert _run(ws, publisher=pub).status == "done"
+    assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert pub.drafts == []
     assert "- [x]" in (ws / "topics.md").read_text(encoding="utf-8")
+
+
+def test_missing_topic_file_does_not_mark_done(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    (ws / "topics.md").unlink()
+    assert publish_approved(ws, "2026-12-02", FakePublisher()).status == "failed"
+    assert not _state(ws).get("topic_marked")
+
+
+def test_review_approval_uses_edited_article(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    _run(ws)
+    edited = parse_article(RAW)
+    approve_review(ws, "2026-12-02", edited)
+    edited.title = "审稿人修改的标题"
+    approve_review(ws, "2026-12-02", edited)
+    pub = FakePublisher()
+    assert publish_approved(ws, "2026-12-02", pub).status == "done"
+    assert pub.drafts[0]["title"] == "审稿人修改的标题"
+    assert _state(ws)["article"]["title"] != pub.drafts[0]["title"]
+
+
+def test_review_rejects_empty_article_and_post_upload_edit(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    _run(ws)
+    empty = parse_article(RAW)
+    empty.body = ""
+    with pytest.raises(ArticleError):
+        approve_review(ws, "2026-12-02", empty)
+    _approve(ws)
+    publish_approved(ws, "2026-12-02", FakePublisher(fail=True))
+    changed = parse_article(RAW)
+    changed.cover_phrase = "新封面"
+    with pytest.raises(ArticleError):
+        approve_review(ws, "2026-12-02", changed)
+
+
+def test_out_of_bounds_auto_draft_can_be_repaired_by_human(tmp_path: Path) -> None:
+    class ShortWriter(FakeWriter):
+        def generate(self, prompt: str) -> str:
+            self.calls += 1
+            return RAW.replace(BODY, "短" * 600)
+
+    ws = _ws(tmp_path)
+    result = _run(ws, writer=ShortWriter(), max_rounds=0)
+    assert result.status == "failed"
+    assert (ws / "out/2026-12-02/article.md").is_file()
+    approve_review(ws, "2026-12-02", parse_article(RAW))
+    assert publish_approved(ws, "2026-12-02", FakePublisher()).status == "done"
+
+
+def test_previous_day_awaiting_review_does_not_block_today(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    assert _run(ws).status == "awaiting_review"
+    assert _run(ws, now=TOMORROW).status == "awaiting_review"
+    assert _state(ws, "2026-12-03")["topic"] == "腾冲"
+    assert _run(ws, now=TOMORROW, max_pending_review=2).status == "awaiting_review"
+
+
+def test_review_backlog_pauses_new_topic(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    assert _run(ws).status == "awaiting_review"
+    assert _run(ws, now=TOMORROW, max_pending_review=1).status == "review_backlog"
+    assert not (ws / "out/2026-12-03/state.json").exists()
+
+
+def test_same_title_topics_are_claimed_and_marked_by_day(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    (ws / "topics.md").write_text("- [ ] 同名题\n- [ ] 同名题\n", encoding="utf-8")
+    assert _run(ws).status == "awaiting_review"
+    assert _run(ws, now=TOMORROW).status == "awaiting_review"
+    _approve(ws)
+    assert publish_approved(ws, "2026-12-02", FakePublisher()).status == "done"
+    lines = (ws / "topics.md").read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("- [x]")
+    assert lines[1].startswith("- [ ]")
+    state = _state(ws)
+    state["topic_marked"] = False
+    (ws / "out/2026-12-02/state.json").write_text(json.dumps(state), encoding="utf-8")
+    assert publish_approved(ws, "2026-12-02", FakePublisher()).status == "done"
+    assert (ws / "topics.md").read_text(encoding="utf-8").splitlines()[1].startswith("- [ ]")
 
 
 def test_concurrent_run_is_refused(tmp_path: Path) -> None:
@@ -263,7 +449,7 @@ def test_concurrent_run_is_refused(tmp_path: Path) -> None:
         assert _run(ws).status == "busy"
 
 
-def test_stale_lock_is_cleared(tmp_path: Path) -> None:
+def test_old_lock_file_does_not_block(tmp_path: Path) -> None:
     lock = tmp_path / "out/.daily.lock"
     lock.parent.mkdir(parents=True)
     lock.write_text("1", encoding="utf-8")
@@ -271,23 +457,129 @@ def test_stale_lock_is_cleared(tmp_path: Path) -> None:
     os.utime(lock, (old, old))
     with workspace_lock(lock):
         assert lock.exists()
-    assert not lock.exists()
+    assert lock.exists()  # 文件不删除，锁由进程释放
+    with workspace_lock(lock):
+        pass
 
 
 def test_missing_font_fails_without_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cover_mod, "find_songti", lambda: None)
     pub = FakePublisher()
-    r = _run(_ws(tmp_path), publisher=pub)
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    r = publish_approved(ws, "2026-12-02", pub)
     assert r.status == "failed"
     assert "字体" in r.message
     assert pub.uploads == 0
 
 
+def test_ip_whitelist_failure_is_typed_for_alert(tmp_path: Path) -> None:
+    class BadIp(FakePublisher):
+        def add_draft(self, article: dict[str, Any]) -> str:
+            raise WeChatError(40164, "invalid ip", "draft/add")
+
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    assert publish_approved(ws, "2026-12-02", BadIp()).status == "ip_unlisted"
+    assert _state(ws)["review_approved"] is True
+    assert _state(ws)["draft_pending"] is False
+
+
+def test_retry_approved_does_not_block_on_one_failed_draft(tmp_path: Path) -> None:
+    class FirstFails(FakePublisher):
+        def add_draft(self, article: dict[str, Any]) -> str:
+            if not self.drafts:
+                self.drafts.append({"failed": True})
+                raise WeChatError(40164, "invalid ip", "draft/add")
+            return super().add_draft(article)
+
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    _run(ws, now=TOMORROW)
+    approve_review(ws, "2026-12-03", parse_article(RAW))
+    results = retry_approved(ws, FirstFails())
+    assert [r.status for r in results] == ["ip_unlisted", "done"]
+
+
 def test_daily_no_topic(tmp_path: Path) -> None:
-    assert _run(tmp_path, publisher=None).status == "no_topic"
+    assert _run(tmp_path).status == "no_topic"
 
 
 def test_wechat_error_hint() -> None:
     with pytest.raises(WeChatError, match="白名单"):
         _check({"errcode": 40164, "errmsg": "invalid ip"}, "stable_token")
     assert _check({"errcode": 0, "media_id": "m"}, "x")["media_id"] == "m"
+
+
+def test_wechat_rejects_missing_access_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wechat_mod, "request_json", lambda *a, **k: {"access_token": None})
+    client = WeChatClient("wx", SecretStr("test-secret"))
+    with pytest.raises(WeChatError, match="access_token"):
+        client.token()
+
+
+def test_wechat_write_rejects_null_media_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = WeChatClient("app-id", SecretStr("fake-secret"))
+    client._token = SecretStr("test-token")
+    monkeypatch.setattr(wechat_mod, "post_multipart", lambda *a, **k: {"media_id": None})
+    monkeypatch.setattr(wechat_mod, "request_json", lambda *a, **k: {"media_id": None})
+    cover = tmp_path / "cover.jpg"
+    cover.write_bytes(b"fake")
+    with pytest.raises(WeChatUncertain):
+        client.upload_image(cover)
+    with pytest.raises(WeChatUncertain):
+        client.add_draft({"title": "test"})
+
+
+def test_wechat_draft_reconciliation_pages_and_matches_thumb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = WeChatClient("app-id", SecretStr("fake-secret"))
+    client._token = SecretStr("test-token")
+    pages = [
+        {
+            "total_count": 21,
+            "item": [
+                {
+                    "media_id": f"old-{i}",
+                    "content": {"news_item": [{"title": "同标题", "thumb_media_id": "old-thumb"}]},
+                }
+                for i in range(20)
+            ],
+        },
+        {
+            "total_count": 21,
+            "item": [
+                {
+                    "media_id": "ours",
+                    "content": {"news_item": [{"title": "同标题", "thumb_media_id": "our-thumb"}]},
+                }
+            ],
+        },
+    ]
+    offsets: list[int] = []
+
+    def fake_request(_url: str, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        offsets.append(payload["offset"])
+        return pages[len(offsets) - 1]
+
+    monkeypatch.setattr(wechat_mod, "request_json", fake_request)
+    assert client.find_draft("同标题", "our-thumb") == "ours"
+    assert offsets == [0, 20]
+
+
+def test_find_unfinished_ignores_backup_dirs(tmp_path: Path) -> None:
+    from inkloop.core.daily import find_unfinished
+
+    for name in ("2026-12-02.bak", "2026-12-03"):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "state.json").write_text(json.dumps({"topic": name}), encoding="utf-8")
+    st = find_unfinished(tmp_path)
+    assert st is not None
+    assert st.dir.name == "2026-12-03"

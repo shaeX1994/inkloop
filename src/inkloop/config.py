@@ -17,7 +17,7 @@ import stat
 import sys
 import tomllib
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
@@ -143,15 +143,45 @@ class WeChatSettings(_Strict):
     proxy: SecretStr | None = None  # 可能含代理凭据
 
 
+class FeishuSettings(_Strict):
+    alert_receive_id: NonEmptyStr | None = None
+    alert_receive_id_type: Literal["chat_id", "open_id"] = "chat_id"
+
+
 class Settings(_Strict):
     schedule: ScheduleSettings = ScheduleSettings()
     pipeline: PipelineSettings = PipelineSettings()
     gemini: GeminiSettings
     openai: OpenAISettings = OpenAISettings()
     wechat: WeChatSettings = WeChatSettings()
+    feishu: FeishuSettings = FeishuSettings()
 
 
 # ---------- loading ----------
+
+
+_UTF8_BOM = b"\xef\xbb\xbf"
+_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+_TOML_POS = re.compile(r"\(at line (\d+), column (\d+)\)")
+_TOML_HINT = (
+    "常见原因：Windows 路径写在双引号里却用了单个反斜杠（改用单引号 '...' 或写成 \\\\）、"
+    "值没加引号、用了中文引号、同一个键或段重复"
+)
+
+
+def _decode_toml_bytes(path: Path, raw: bytes) -> str:
+    if raw.startswith(_UTF16_BOMS):
+        raise ConfigError(
+            f"配置文件格式错误: {path}（UTF-16 编码，常见于 PowerShell 5 的 > 或 Out-File；"
+            "请用记事本或 VS Code 另存为 UTF-8）"
+        )
+    # 记事本 / PowerShell 的 -Encoding utf8 会写入 BOM；tomllib 不认，这里直接剥掉
+    if raw.startswith(_UTF8_BOM):
+        raw = raw[len(_UTF8_BOM) :]
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError(f"配置文件格式错误: {path}（不是 UTF-8 编码，请另存为 UTF-8）") from None
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -159,18 +189,23 @@ def _read_toml(path: Path) -> dict[str, Any]:
         # Windows 上打开目录抛 PermissionError 而不是 IsADirectoryError，先显式判断
         if path.is_dir():
             raise IsADirectoryError(path)
-        with path.open("rb") as f:
-            return tomllib.load(f)
+        raw = path.read_bytes()
     except FileNotFoundError as e:
         raise ConfigError(f"配置文件不存在: {path}") from e
     except IsADirectoryError as e:
         raise ConfigError(f"配置路径是目录而不是文件: {path}") from e
     except OSError as e:
         raise ConfigError(f"配置文件无法读取: {path}（{e.__class__.__name__}）") from e
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
-        # 不回显文件内容
+    text = _decode_toml_bytes(path, raw)
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        # 不回显文件内容：tomllib 的消息可能带出个别字符，只取行列号
+        m = _TOML_POS.search(str(e))
+        where = f"第 {m.group(1)} 行第 {m.group(2)} 列，" if m else ""
         raise ConfigError(
-            f"配置文件格式错误: {path}（{e.__class__.__name__}，需为 UTF-8 编码的 TOML）"
+            f"配置文件格式错误: {path}（TOML 语法错误，{where}"
+            f"需为 UTF-8 编码的 TOML；{_TOML_HINT}）"
         ) from None
 
 

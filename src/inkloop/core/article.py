@@ -66,7 +66,7 @@ def parse_article(raw: str) -> Article:
     title = found["标题"].splitlines()[0].strip().strip('《》"“”')
     body = found["正文"]
     refs = [
-        line.strip().lstrip("-*0123456789.、 ").strip()
+        re.sub(r"^(?:[-*]\s+|\d+[.、]\s*)", "", line.strip())
         for line in found.get("参考来源", "").splitlines()
         if line.strip()
     ]
@@ -205,41 +205,79 @@ def write_and_refine(
     pass_score: float = 4.0,
     min_gain: float = 0.2,
     start: Article | None = None,
+    checkpoint: dict[str, Any] | None = None,
     on_progress: Progress | None = None,
 ) -> Draft:
     """写初稿 → 评审 → 按意见改写，直到达标、提升停滞或用完轮数。返回得分最高的一版。
 
     每生成一版、每评审一次都通过 on_progress 报告，调用方据此落检查点；
-    传入 start 时从这份稿件继续（跳过写初稿），用于中断后恢复。
+    checkpoint 记录待评候选、已评最佳稿、轮次和下一步；恢复时不重做已完成的步骤。
     """
     report = on_progress or (lambda _: None)
-    article = start or _generate(writer, build_write_prompt(topic, style_guide))
-    report({"candidate": article.to_dict()})
-    best: tuple[float, Article] | None = None
-    history: list[dict[str, Any]] = []
-    for rnd in range(max_rounds + 1):
+    saved = checkpoint or {}
+    article = Article.from_dict(saved["candidate"]) if saved.get("candidate") else start
+    if article is None:
+        article = _generate(writer, build_write_prompt(topic, style_guide))
+        report(
+            {
+                "candidate": article.to_dict(),
+                "round": 0,
+                "phase": "judge",
+                "round_limit": max_rounds,
+            }
+        )
+    best = (
+        (float(saved["score"]), Article.from_dict(saved["best"]))
+        if saved.get("best") and saved.get("score") is not None
+        else None
+    )
+    history: list[dict[str, Any]] = list(saved.get("review_history") or [])
+    rnd = int(saved.get("round", 0))
+    limit = int(saved.get("round_limit", max_rounds))
+    phase = str(saved.get("phase", "judge"))
+    while True:
+        if phase == "complete":
+            break
+        if phase == "revise":
+            feedback = saved.get("feedback")
+            if not isinstance(feedback, dict):
+                raise ArticleError("检查点缺少改稿意见")
+            article = _generate(writer, build_revise_prompt(article, feedback))
+            rnd += 1
+            report({"candidate": article.to_dict(), "round": rnd, "phase": "judge"})
+            phase = "judge"
         try:
             fb = validate_feedback(judge.judge(JUDGE_SYSTEM, article.to_text()))
         except Exception as e:  # noqa: BLE001 - 评审失败要记录并让调用方决定是否重试，不能静默当作通过
             log.warning("评审失败：%s", e)
-            history.append({"round": rnd, "error": str(e)})
-            break
+            return Draft(
+                best[1] if best else article, best[0] if best else 0.0, rnd, history, reviewed=False
+            )
         score = average_score(fb)
         chars = count_chars(article.body)
         history.append({"round": rnd, "score": score, "chars": chars, "feedback": fb})
         log.info("第 %d 版：均分 %.2f，正文 %d 字", rnd, score, chars)
         prev_best = best[0] if best else None
-        if best is None or score > best[0]:
+        if BODY_MIN <= chars <= BODY_MAX and (best is None or score > best[0]):
             best = (score, article)
-        report({"best": best[1].to_dict(), "score": best[0], "review_history": history})
-        if score >= pass_score and not fb["must_fix"] and BODY_MIN <= chars <= BODY_MAX:
+        stop = (
+            (score >= pass_score and not fb["must_fix"] and BODY_MIN <= chars <= BODY_MAX)
+            or (prev_best is not None and score - prev_best < min_gain)
+            or rnd >= limit
+        )
+        progress: dict[str, Any] = {
+            "review_history": history,
+            "round": rnd,
+            "phase": "complete" if stop else "revise",
+            "feedback": fb,
+        }
+        if best is not None:
+            progress.update({"best": best[1].to_dict(), "score": best[0]})
+        report(progress)
+        if stop:
             break
-        if prev_best is not None and score - prev_best < min_gain:
-            break
-        if rnd == max_rounds:
-            break
-        article = _generate(writer, build_revise_prompt(article, fb))
-        report({"candidate": article.to_dict()})
+        saved = progress
+        phase = "revise"
     if best is None:
         return Draft(article, 0.0, len(history), history, reviewed=False)
     return Draft(best[1], best[0], len(history), history)

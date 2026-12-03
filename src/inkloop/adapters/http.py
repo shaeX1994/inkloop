@@ -43,9 +43,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def require_https(url: str) -> str:
     """自定义接入地址必须是 https，否则密钥会以明文发出。"""
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme != "https" or not parts.hostname:
-        raise ValueError("接入地址必须是 https://主机名 形式")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        valid = parts.scheme == "https" and bool(parts.hostname) and parts.username is None
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("接入地址必须是无内嵌凭据的 https://主机名 形式")
     return url.rstrip("/")
 
 
@@ -63,7 +67,7 @@ def _send(
     retries: int,
     backoff: float,
 ) -> bytes:
-    host = req.host
+    host = urllib.parse.urlsplit(req.full_url).hostname or "<未知主机>"
     for attempt in range(retries + 1):
         try:
             with opener.open(req, timeout=timeout) as resp:
@@ -78,11 +82,14 @@ def _send(
             raise HttpError(f"{host} 返回 HTTP {e.code}", e.code, body) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             reason = getattr(e, "reason", e)
+            reason_type = type(reason).__name__
             if attempt < retries:
-                log.warning("连接 %s 失败（%s），%ss 后重试", host, reason, backoff * (attempt + 1))
+                log.warning(
+                    "连接 %s 失败（%s），%ss 后重试", host, reason_type, backoff * (attempt + 1)
+                )
                 time.sleep(backoff * (attempt + 1))
                 continue
-            raise HttpError(f"连接 {host} 失败：{reason}") from None
+            raise HttpError(f"连接 {host} 失败（{reason_type}）") from None
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -117,7 +124,7 @@ def request_json(
         hdrs["Content-Type"] = "application/json; charset=utf-8"
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)  # noqa: S310 - 只访问固定的 https 接口
     data = _send(req, opener or build_opener(), timeout, retries, backoff)
-    return _parse(data, req.host)
+    return _parse(data, urllib.parse.urlsplit(req.full_url).hostname)
 
 
 def post_multipart(
@@ -149,4 +156,4 @@ def post_multipart(
         method="POST",
     )
     data = _send(req, opener or build_opener(), timeout, retries, backoff)
-    return _parse(data, req.host)
+    return _parse(data, urllib.parse.urlsplit(req.full_url).hostname)

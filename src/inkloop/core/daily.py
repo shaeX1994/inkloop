@@ -1,20 +1,18 @@
-"""每日任务：选题 → 写作与自评 → 封面 → 存入公众号草稿箱。
+"""每日任务：选题 → 写作与自评 → 等待人工审稿。
 
 可重复执行（计划任务会每小时重跑），按这几条保证不重复、不丢活：
-- 工作区独占锁：同一时间只有一个 daily 在跑（计划任务与手动补跑重叠时，后来者直接退出）。
+- 工作区独占锁：由操作系统在进程退出时释放，不按文件年龄抢锁。
 - 检查点：每生成一版、每评审一次、每完成一步都写入 out/<日期>/state.json；重跑从断点继续。
-- 未完成的任务优先恢复，跨过零点也一样；完成之后才领取新选题。
-- 建草稿前先记录「提交中」；结果未知时先在草稿箱按标题对账，查不到才重新提交。
-- 选题按文本核销（不靠行号），草稿已存但选题未核销时，重跑会补上。
+- 每天独立领取一个选题，上一天待审或待存草稿不阻塞新稿。
+- 人工明确批准后的稿件，才允许生成封面和存入草稿箱。
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import re
-import time
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,41 +21,61 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from inkloop.core.article import Article, render_html, write_and_refine
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
+from inkloop.core.article import (
+    DIGEST_MAX,
+    PHRASE_MAX,
+    TITLE_MAX,
+    Article,
+    ArticleError,
+    render_html,
+    write_and_refine,
+)
 from inkloop.core.cover import CoverError, is_valid_jpeg, make_cover
-from inkloop.ports import Judge, Publisher, Writer
+from inkloop.ports import DefiniteWriteFailure, Judge, Publisher, Writer
 
 log = logging.getLogger(__name__)
 
 TOPIC_LINE = re.compile(r"^- \[ \]\s*(.+)$")
-LOCK_STALE_SECONDS = 3 * 3600  # 超过 3 小时的锁视为上次进程异常退出残留
+CLAIM = re.compile(r"\s*<!-- inkloop:([0-9]{4}-[0-9]{2}-[0-9]{2}) -->$")
+IP_NOT_LISTED = 40164
 
 
 class Busy(RuntimeError):
     """另一个 daily 正在运行。"""
 
 
+class PublicationUncertain(RuntimeError):
+    """远端写入结果未知；等待对账，绝不自动重复提交。"""
+
+
 @contextmanager
 def workspace_lock(path: Path) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    for _ in range(2):
+    with path.open("a+b") as handle:
+        if handle.seek(0, 2) == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            age = time.time() - path.stat().st_mtime
-            if age < LOCK_STALE_SECONDS:
-                raise Busy(f"另一个任务正在运行（锁文件 {path}）") from None
-            log.warning("清理残留锁文件（%d 分钟前）", age // 60)
-            path.unlink(missing_ok=True)
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
+            if sys.platform == "win32":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Busy(f"另一个任务正在运行（锁文件 {path}）") from None
         try:
             yield
         finally:
-            path.unlink(missing_ok=True)
-        return
-    raise Busy("无法获取锁")  # pragma: no cover - 两次都撞上新建的锁
+            handle.seek(0)
+            if sys.platform == "win32":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -75,9 +93,49 @@ def next_topic(topics_file: Path) -> str | None:
         return None
     for line in topics_file.read_text(encoding="utf-8").splitlines():
         m = TOPIC_LINE.match(line.strip())
-        if m:
+        if m and not CLAIM.search(m.group(1)):
             return m.group(1).strip()
     return None
+
+
+def claim_topic(topics_file: Path, day: str) -> str | None:
+    """以日期作为本地任务 ID 占用一行；崩溃后可按标记恢复同一选题。"""
+    if not topics_file.is_file():
+        return None
+    lines = topics_file.read_text(encoding="utf-8").splitlines()
+    marker = f"<!-- inkloop:{day} -->"
+    for line in lines:
+        if marker in line:
+            match = TOPIC_LINE.match(line.strip())
+            if match:
+                return CLAIM.sub("", match.group(1)).strip()
+    for i, line in enumerate(lines):
+        match = TOPIC_LINE.match(line.strip())
+        if match and not CLAIM.search(match.group(1)):
+            topic = match.group(1).strip()
+            lines[i] = f"{line} {marker}"
+            _atomic_write(topics_file, "\n".join(lines) + "\n")
+            return topic
+    return None
+
+
+def mark_claimed_topic_done(topics_file: Path, day: str, note: str) -> bool:
+    """只核销本任务拥有的选题；同名行和核销后崩溃都不会误勾。"""
+    if not topics_file.is_file():
+        return False
+    lines = topics_file.read_text(encoding="utf-8").splitlines()
+    marker = f"<!-- inkloop:{day} -->"
+    for i, line in enumerate(lines):
+        if marker not in line:
+            continue
+        if "- [x]" in line:
+            return True
+        if not TOPIC_LINE.match(line.strip()):
+            return False
+        lines[i] = line.replace("- [ ]", "- [x]", 1) + f"  <!-- {note} -->"
+        _atomic_write(topics_file, "\n".join(lines) + "\n")
+        return True
+    return False
 
 
 def mark_topic_done(topics_file: Path, text: str, note: str) -> bool:
@@ -130,20 +188,35 @@ class State:
         return bool(self.get("draft_media_id")) and bool(self.get("topic_marked"))
 
 
+_DATE_DIR = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _states(out_dir: Path) -> list[State]:
+    if not out_dir.is_dir():
+        return []
+    dated = (p for p in out_dir.iterdir() if p.is_dir() and _DATE_DIR.fullmatch(p.name))
+    return [State(p) for p in sorted(dated)]
+
+
 def find_unfinished(out_dir: Path) -> State | None:
     """最早的一个已领题但未完成的任务（跨日期恢复）。"""
-    if not out_dir.is_dir():
-        return None
-    for d in sorted(p for p in out_dir.iterdir() if p.is_dir()):
-        st = State(d)
+    for st in _states(out_dir):
         if st.get("topic") and not st.finished:
             return st
     return None
 
 
+def pending_review_count(workspace: Path) -> int:
+    """统计已生成、尚未经人工批准的稿件。"""
+    return sum(
+        bool(state.get("article") or state.get("candidate")) and not state.get("review_approved")
+        for state in _states(workspace / "out")
+    )
+
+
 @dataclass
 class DailyResult:
-    status: str  # done / already_done / no_topic / busy / failed
+    status: str  # awaiting_review / already_done / no_topic / busy / failed
     message: str
     out_dir: Path | None = None
 
@@ -153,11 +226,10 @@ def run_daily(
     *,
     writer: Writer,
     judge: Judge,
-    publisher: Publisher | None,
     timezone: str = "Asia/Shanghai",
-    author: str = "",
     max_rounds: int = 2,
     min_gain: float = 0.2,
+    max_pending_review: int = 3,
     now: datetime | None = None,
 ) -> DailyResult:
     out_dir = workspace / "out"
@@ -167,11 +239,10 @@ def run_daily(
                 workspace,
                 writer=writer,
                 judge=judge,
-                publisher=publisher,
                 today=(now or datetime.now(ZoneInfo(timezone))).strftime("%Y-%m-%d"),
-                author=author,
                 max_rounds=max_rounds,
                 min_gain=min_gain,
+                max_pending_review=max_pending_review,
             )
     except Busy as e:
         return DailyResult("busy", str(e))
@@ -182,32 +253,34 @@ def _run(
     *,
     writer: Writer,
     judge: Judge,
-    publisher: Publisher | None,
     today: str,
-    author: str,
     max_rounds: int,
     min_gain: float,
+    max_pending_review: int,
 ) -> DailyResult:
     out_dir = workspace / "out"
     topics_file = workspace / "topics.md"
 
-    # 1. 先恢复未完成的任务；没有才看今天是否已完成，再领新题
-    state = find_unfinished(out_dir)
-    if state is None:
-        today_state = State(out_dir / today)
-        if today_state.finished:
-            return DailyResult("already_done", f"{today} 的草稿已存入，跳过", today_state.dir)
-        topic = next_topic(topics_file)
+    # 每日写作独立于旧稿的人审和投递状态；同一天的检查点优先恢复。
+    state = State(out_dir / today)
+    if state.get("review_approved") or state.get("article"):
+        approved = bool(state.get("review_approved"))
+        status = "already_done" if approved else "awaiting_review"
+        message = f"{today} 的稿件已审定" if approved else f"{today} 的稿件已生成，等待人工审稿"
+        return DailyResult(status, message, state.dir)
+    if not state.get("topic"):
+        pending = pending_review_count(workspace)
+        if pending >= max_pending_review:
+            return DailyResult("review_backlog", f"待审稿已有 {pending} 篇，暂停领取新选题")
+        topic = claim_topic(topics_file, today)
         if topic is None:
             return DailyResult("no_topic", f"{topics_file} 里没有待写选题（格式：- [ ] 选题）")
-        state = today_state
         state.set("topic", topic)
     topic = str(state.get("topic"))
     log.info("选题：%s（%s）", topic, state.dir.name)
 
     # 2. 写作与自评（每一步都落检查点）
     if not state.get("article"):
-        resume = state.get("best") or state.get("candidate")
         draft = write_and_refine(
             writer,
             judge,
@@ -215,31 +288,146 @@ def _run(
             load_style_guide(workspace / "style"),
             max_rounds=max_rounds,
             min_gain=min_gain,
-            start=Article.from_dict(resume) if resume else None,
+            checkpoint=state.data,
             on_progress=state.update,
         )
         if not draft.reviewed:
+            if state.get("phase") == "complete" and state.get("candidate"):
+                _atomic_write(state.dir / "article.md", draft.article.to_text())
+                return DailyResult(
+                    "failed", "自动稿未达到交付边界；可人工修订 article.md 后显式批准", state.dir
+                )
             return DailyResult("failed", "评审未完成，稿件已保存，下次重跑只补评审", state.dir)
         state.update({"article": draft.article.to_dict(), "score": draft.score})
-        log.info("定稿：《%s》 均分 %.2f", draft.article.title, draft.score)
+        log.info("待审稿：《%s》 均分 %.2f", draft.article.title, draft.score)
     article = Article.from_dict(state.get("article"))
-    content = render_html(article)
     _atomic_write(state.dir / "article.md", article.to_text())
-    _atomic_write(state.dir / "article.html", content)
+    return DailyResult("awaiting_review", f"待人工审稿：《{article.title}》", state.dir)
 
-    # 3–4. 封面与草稿箱
-    failure = _cover_and_publish(
-        state, publisher, article, content=content, topic=topic, author=author
-    )
-    if failure is not None:
-        return failure
 
-    # 5. 核销选题（草稿已存但上次没来得及核销时，这里补上）
-    if not state.get("topic_marked"):
-        if not mark_topic_done(topics_file, topic, f"{state.dir.name} 已存草稿"):
-            log.warning("topics.md 里没找到待写的「%s」，可能已被手动处理", topic)
-        state.update({"topic_marked": True, "last_error": None})
-    return DailyResult("done", f"已存入草稿箱：《{article.title}》", state.dir)
+def _checked_day(day: str) -> str:
+    if not _DATE_DIR.fullmatch(day):
+        raise ArticleError("任务日期格式应为 YYYY-MM-DD")
+    return day
+
+
+def _checked_article(article: Article) -> Article:
+    if not article.title.strip() or len(article.title) > TITLE_MAX:
+        raise ArticleError("审定标题不能为空且不得超过公众号上限")
+    if not article.cover_phrase.strip() or len(article.cover_phrase) > PHRASE_MAX:
+        raise ArticleError("封面短语不能为空且不得超过上限")
+    if not article.digest.strip() or len(article.digest) > DIGEST_MAX:
+        raise ArticleError("摘要不能为空且不得超过上限")
+    if not article.body.strip():
+        raise ArticleError("审定正文不能为空")
+    return article
+
+
+def approve_review(workspace: Path, day: str, reviewed_article: Article) -> None:
+    """仅由人工审稿入口调用；保留初稿，另存审定稿供后续排版与投递。"""
+    day = _checked_day(day)
+    article = _checked_article(reviewed_article)
+    with workspace_lock(workspace / "out" / ".daily.lock"):
+        state = State(workspace / "out" / day)
+        if not state.get("article") and not state.get("candidate"):
+            raise ArticleError("该日期没有待审稿件")
+        previous = state.get("approved_article")
+        if previous != article.to_dict() and (
+            state.get("thumb_media_id")
+            or state.get("upload_pending")
+            or state.get("draft_pending")
+            or state.get("draft_media_id")
+        ):
+            raise ArticleError("封面或草稿已提交，不能原地替换审定稿")
+        state.update(
+            {
+                "article": state.get("article") or state.get("candidate"),
+                "approved_article": article.to_dict(),
+                "review_approved": True,
+            }
+        )
+        _atomic_write(state.dir / "article.md", article.to_text())
+
+
+def publish_approved(
+    workspace: Path, day: str, publisher: Publisher | None, *, author: str = ""
+) -> DailyResult:
+    """人审通过后进入排版与微信草稿阶段；不从模型得分推断批准。"""
+    day = _checked_day(day)
+    out_dir = workspace / "out"
+    try:
+        with workspace_lock(out_dir / ".daily.lock"):
+            state = State(out_dir / day)
+            approved = state.get("approved_article")
+            if not state.get("review_approved") or not isinstance(approved, dict):
+                return DailyResult("failed", "稿件尚未经过人工批准，不得存入草稿箱", state.dir)
+            article = _checked_article(Article.from_dict(approved))
+            content = render_html(article)  # 后续排版器接在这里、微信提交之前
+            _atomic_write(state.dir / "article.html", content)
+            failure = _cover_and_publish(
+                state,
+                publisher,
+                article,
+                content=content,
+                topic=str(state.get("topic")),
+                author=author,
+            )
+            if failure is not None:
+                return failure
+            if not state.get("topic_marked"):
+                topics_file = workspace / "topics.md"
+                if not mark_claimed_topic_done(topics_file, day, f"{day} 已存草稿"):
+                    return DailyResult(
+                        "failed", "草稿已存入，但选题核销失败；请检查选题文件", state.dir
+                    )
+                state.update({"topic_marked": True, "last_error": None})
+            return DailyResult("done", f"已存入草稿箱：《{article.title}》", state.dir)
+    except Busy as e:
+        return DailyResult("busy", str(e))
+
+
+def retry_approved(
+    workspace: Path, publisher: Publisher | None, *, author: str = ""
+) -> list[DailyResult]:
+    """重试所有已批准但尚未完成的草稿；单篇失败不阻断其他稿件。"""
+    pending = [
+        state.dir.name
+        for state in _states(workspace / "out")
+        if state.get("review_approved") and not state.finished
+    ]
+    return [publish_approved(workspace, day, publisher, author=author) for day in pending]
+
+
+def resolve_upload(
+    workspace: Path, day: str, media_id: str | None, *, confirmed_absent: bool = False
+) -> None:
+    """人工核对永久素材后记录 ID，或确认远端不存在后允许重试。"""
+    day = _checked_day(day)
+    if (not media_id and not confirmed_absent) or (
+        media_id is not None and (confirmed_absent or not media_id.strip())
+    ):
+        raise ArticleError("必须提供素材 media_id，或明确确认远端不存在")
+    with workspace_lock(workspace / "out" / ".daily.lock"):
+        state = State(workspace / "out" / day)
+        if not state.get("review_approved") or not state.get("upload_pending"):
+            raise ArticleError("该任务没有待核对的封面上传")
+        state.update({"thumb_media_id": media_id, "upload_pending": False})
+
+
+def resolve_draft(
+    workspace: Path, day: str, media_id: str | None, *, confirmed_absent: bool = False
+) -> None:
+    """人工核对草稿后记录 ID，或确认远端不存在后允许重试。"""
+    day = _checked_day(day)
+    if (not media_id and not confirmed_absent) or (
+        media_id is not None and (confirmed_absent or not media_id.strip())
+    ):
+        raise ArticleError("必须提供草稿 media_id，或明确确认远端不存在")
+    with workspace_lock(workspace / "out" / ".daily.lock"):
+        state = State(workspace / "out" / day)
+        if not state.get("review_approved") or not state.get("draft_pending"):
+            raise ArticleError("该任务没有待核对的草稿提交")
+        state.update({"draft_media_id": media_id, "draft_pending": False})
 
 
 def _cover_and_publish(
@@ -253,12 +441,13 @@ def _cover_and_publish(
 ) -> DailyResult | None:
     """返回 None 表示草稿已在草稿箱；否则返回失败结果（产物已留在本地）。"""
     cover = state.dir / "cover.jpg"
-    if not is_valid_jpeg(cover):
+    if state.get("cover_phrase") != article.cover_phrase or not is_valid_jpeg(cover):
         try:
             make_cover(article.cover_phrase, topic_place(topic), cover)
         except CoverError as e:
             state.set("last_error", str(e))
             return DailyResult("failed", f"封面生成失败：{e}", state.dir)
+        state.set("cover_phrase", article.cover_phrase)
     if state.get("draft_media_id"):
         return None
     if publisher is None:
@@ -267,7 +456,13 @@ def _cover_and_publish(
         _publish(state, publisher, article, content=content, cover=cover, author=author)
     except Exception as e:  # noqa: BLE001 - 任何失败都落地本地产物与错误，等下次重跑或人工粘贴
         state.set("last_error", str(e))
-        return DailyResult("failed", f"存草稿失败：{e}。文章与封面在 {state.dir}", state.dir)
+        if isinstance(e, DefiniteWriteFailure) and e.error_code == IP_NOT_LISTED:
+            status = "ip_unlisted"
+        elif state.get("upload_pending") or state.get("draft_pending"):
+            status = "needs_reconciliation"
+        else:
+            status = "failed"
+        return DailyResult(status, f"存草稿失败：{e}。文章与封面在 {state.dir}", state.dir)
     return None
 
 
@@ -275,24 +470,37 @@ def _publish(
     state: State, publisher: Publisher, article: Article, *, content: str, cover: Path, author: str
 ) -> None:
     if not state.get("thumb_media_id"):
-        state.set("thumb_media_id", publisher.upload_image(cover))
+        if state.get("upload_pending"):
+            raise PublicationUncertain("封面上传结果未知，请先核对永久素材，避免重复上传")
+        state.set("upload_pending", True)
+        try:
+            image_id = publisher.upload_image(cover)
+        except DefiniteWriteFailure:
+            state.set("upload_pending", False)
+            raise
+        state.update({"thumb_media_id": image_id, "upload_pending": False})
     if state.get("draft_pending"):
         # 上次提交结果未知（超时或进程退出）：先对账，查不到才重新提交
-        found = publisher.find_draft(article.title)
+        found = publisher.find_draft(article.title, str(state.get("thumb_media_id")))
         if found:
             log.info("草稿箱里已有这篇，补记 media_id")
             state.update({"draft_media_id": found, "draft_pending": False})
             return
+        raise PublicationUncertain("草稿提交结果未知，自动对账未找到，需确认后再重试")
     state.set("draft_pending", True)
-    media_id = publisher.add_draft(
-        {
-            "title": article.title,
-            "author": author,
-            "digest": article.digest,
-            "content": content,
-            "thumb_media_id": state.get("thumb_media_id"),
-            "need_open_comment": 0,
-            "only_fans_can_comment": 0,
-        }
-    )
+    try:
+        media_id = publisher.add_draft(
+            {
+                "title": article.title,
+                "author": author,
+                "digest": article.digest,
+                "content": content,
+                "thumb_media_id": state.get("thumb_media_id"),
+                "need_open_comment": 0,
+                "only_fans_can_comment": 0,
+            }
+        )
+    except DefiniteWriteFailure:
+        state.set("draft_pending", False)
+        raise
     state.update({"draft_media_id": media_id, "draft_pending": False})
