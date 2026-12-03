@@ -12,6 +12,7 @@ from pydantic import SecretStr
 from inkloop.adapters import http, llm
 from inkloop.adapters.http import HttpError
 from inkloop.ports import LLMError
+from inkloop.redaction import clear_registered_secrets, register_secret
 
 
 @pytest.mark.parametrize(
@@ -51,7 +52,7 @@ def test_connection_error_does_not_echo_url_or_reason(
         )
     output = caplog.text + str(error.value)
     assert opener.calls == 2
-    assert "relay.example.com" in output
+    assert str(error.value) == "连接 relay.example.com 失败（str）"
     assert "user" not in output
     assert "password" not in output
     assert "reason-secret-from-remote" not in output
@@ -79,8 +80,20 @@ def test_invalid_json_error_uses_hostname_only() -> None:
             opener=Opener(),  # type: ignore[arg-type]
             retries=0,
         )
-    assert "relay.example.com" in str(error.value)
+    assert str(error.value) == "relay.example.com 返回的不是 JSON"
     assert "user:password" not in str(error.value)
+
+
+def test_http_error_redacts_full_body_before_truncating() -> None:
+    secret = "sensitive-needle-123456789"
+    register_secret(secret)
+    try:
+        error = HttpError("upstream failed", body="x" * 295 + secret)
+        assert "sensi" not in error.body
+        assert secret not in error.body
+        assert len(error.body) <= http.BODY_SNIPPET
+    finally:
+        clear_registered_secrets()
 
 
 def test_gemini_tool_failure_does_not_log_remote_body(

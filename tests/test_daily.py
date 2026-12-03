@@ -7,7 +7,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
-from PIL import ImageFont
+from PIL import Image, ImageFont
 from pydantic import SecretStr
 
 from inkloop.adapters import wechat as wechat_mod
@@ -159,6 +159,14 @@ def test_render_escapes_html() -> None:
     assert "参考来源" in out
 
 
+def test_render_heading_followed_immediately_by_body() -> None:
+    article = parse_article(RAW)
+    article.body = "## 小标题\n正文不应进入标题"
+    out = render_html(article)
+    assert "小标题</h3>" in out
+    assert "正文不应进入标题</p>" in out
+
+
 @pytest.mark.parametrize(
     "fb",
     [
@@ -257,7 +265,10 @@ def test_daily_end_to_end_and_idempotent(tmp_path: Path) -> None:
     _approve(ws)
     assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert pub.drafts[0]["thumb_media_id"] == "thumb-1"
-    assert (ws / "out/2026-12-02/cover.jpg").is_file()
+    assert pub.uploads == 1
+    with Image.open(ws / "out/2026-12-02/cover.jpg") as cover:
+        assert cover.format == "JPEG"
+        assert cover.size == cover_mod.SIZE
     assert "- [x] 芒市" in (ws / "topics.md").read_text(encoding="utf-8")
     again = _run(ws)
     assert again.status == "already_done"
@@ -269,10 +280,12 @@ def test_publish_failure_resumes_without_rewriting(tmp_path: Path) -> None:
     ws, w = _ws(tmp_path), FakeWriter()
     assert _run(ws, writer=w).status == "awaiting_review"
     _approve(ws)
-    r = publish_approved(ws, "2026-12-02", FakePublisher(fail=True))
+    failing_pub = FakePublisher(fail=True)
+    r = publish_approved(ws, "2026-12-02", failing_pub)
     assert r.status == "failed"
     assert "48001" in r.message
     assert _state(ws)["thumb_media_id"] == "thumb-1"
+    assert failing_pub.uploads == 1
     assert (ws / "out/2026-12-02/article.html").is_file()
     pub = FakePublisher()
     r2 = publish_approved(ws, "2026-12-02", pub)
@@ -406,7 +419,11 @@ def test_out_of_bounds_auto_draft_can_be_repaired_by_human(tmp_path: Path) -> No
     ws = _ws(tmp_path)
     result = _run(ws, writer=ShortWriter(), max_rounds=0)
     assert result.status == "failed"
-    assert (ws / "out/2026-12-02/article.md").is_file()
+    article_file = ws / "out/2026-12-02/article.md"
+    assert article_file.is_file()
+    article_file.write_text("人工修改中的稿件", encoding="utf-8")
+    assert _run(ws, writer=ShortWriter(), max_rounds=0).status == "failed"
+    assert article_file.read_text(encoding="utf-8") == "人工修改中的稿件"
     approve_review(ws, "2026-12-02", parse_article(RAW))
     assert publish_approved(ws, "2026-12-02", FakePublisher()).status == "done"
 
@@ -512,6 +529,14 @@ def test_wechat_error_hint() -> None:
     with pytest.raises(WeChatError, match="白名单"):
         _check({"errcode": 40164, "errmsg": "invalid ip"}, "stable_token")
     assert _check({"errcode": 0, "media_id": "m"}, "x")["media_id"] == "m"
+
+
+@pytest.mark.parametrize("api", ["draft/add", "material/add_material"])
+def test_wechat_ambiguous_write_code_keeps_result_uncertain(api: str) -> None:
+    with pytest.raises(wechat_mod.WeChatUncertain):
+        _check({"errcode": -1, "errmsg": "system busy"}, api)
+    with pytest.raises(WeChatError):
+        _check({"errcode": 40164, "errmsg": "invalid ip"}, api)
 
 
 def test_wechat_rejects_missing_access_token(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -94,13 +94,13 @@ def test_wechat_check_reports_failure(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def fail(self: object) -> int:
-        raise HttpError("连接 api.weixin.qq.com 失败")
+        raise HttpError("连接 api.weixin.qq.com 失败：w-secret")
 
     monkeypatch.setattr(cli.WeChatClient, "draft_count", fail)
     assert cli.main(["wechat-check"]) == 1
-    out = capsys.readouterr().out
-    assert "[x]" in out
-    assert "w-secret" not in out
+    output = capsys.readouterr()
+    assert "[x]" in output.out
+    assert "w-secret" not in output.out + output.err
 
 
 def test_wechat_check_without_section(monkeypatch: pytest.MonkeyPatch) -> None:

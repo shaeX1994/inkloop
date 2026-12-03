@@ -293,7 +293,9 @@ def _run(
         )
         if not draft.reviewed:
             if state.get("phase") == "complete" and state.get("candidate"):
-                _atomic_write(state.dir / "article.md", draft.article.to_text())
+                article_file = state.dir / "article.md"
+                if not article_file.exists():
+                    _atomic_write(article_file, draft.article.to_text())
                 return DailyResult(
                     "failed", "自动稿未达到交付边界；可人工修订 article.md 后显式批准", state.dir
                 )

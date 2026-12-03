@@ -36,6 +36,10 @@ def test_preflight_rejects_invalid_model_url_without_echoing_credentials(
     monkeypatch.setattr(cli.WeChatClient, "draft_count", lambda self: 0)
 
     assert cli.cmd_preflight(argparse.Namespace()) == 1
-    output = capsys.readouterr().out
+    streams = capsys.readouterr()
+    output = streams.out + streams.err
     assert "模型接入配置" in output
     assert "private-password" not in output
+    assert "gemini-test-key" not in output
+    assert "openai-test-key" not in output
+    assert "wechat-test-key" not in output

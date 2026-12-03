@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 from inkloop import cli
+from inkloop.core.daily import Busy
 
 
 def test_review_approve_uses_explicit_reviewed_file(
@@ -58,3 +59,21 @@ def test_upload_resolve_requires_explicit_remote_result(
         "media_id": None,
         "absent": True,
     }
+
+
+def test_review_commands_report_busy_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reviewed = tmp_path / "reviewed.md"
+    reviewed.write_text("【标题】人工标题\n【正文】\n人工正文", encoding="utf-8")
+
+    def busy(*_args: object, **_kwargs: object) -> None:
+        raise Busy("另一个任务正在运行")
+
+    monkeypatch.setattr(cli, "approve_review", busy)
+    monkeypatch.setattr(cli, "resolve_upload", busy)
+    assert cli.main(["review-approve", "2026-12-03", "--file", str(reviewed)]) == 1
+    assert cli.main(["upload-resolve", "2026-12-03", "--confirmed-absent"]) == 1
+    output = capsys.readouterr().err
+    assert "另一个任务正在运行" in output
+    assert "Traceback" not in output

@@ -24,6 +24,7 @@ HINTS = {
     40013: "AppID 无效：检查 secrets.toml 的 [wechat] app_id",
     45009: "接口调用次数已达今日上限",
 }
+DEFINITE_WRITE_CODES = set(HINTS)
 
 
 class WeChatError(DefiniteWriteFailure):
@@ -43,6 +44,8 @@ class WeChatUncertain(RuntimeError):
 def _check(resp: dict[str, Any], api: str) -> dict[str, Any]:
     code = int(resp.get("errcode", 0) or 0)
     if code != 0:
+        if api in {"draft/add", "material/add_material"} and code not in DEFINITE_WRITE_CODES:
+            raise WeChatUncertain(f"微信 {api} 返回 errcode={code}，写入结果需核对")
         raise WeChatError(code, str(resp.get("errmsg", "")), api)
     return resp
 

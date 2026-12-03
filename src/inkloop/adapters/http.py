@@ -28,7 +28,7 @@ class HttpError(RuntimeError):
     def __init__(self, message: str, status: int | None = None, body: str = "") -> None:
         super().__init__(redact(message))
         self.status = status
-        self.body = redact(body[:BODY_SNIPPET])
+        self.body = redact(body)[:BODY_SNIPPET]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

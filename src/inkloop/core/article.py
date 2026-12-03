@@ -321,8 +321,10 @@ def render_html(article: Article) -> str:
         if not block:
             continue
         if block.startswith("#"):
-            out.append(f'<h3 style="{H_STYLE}">{_inline(block.lstrip("#").strip())}</h3>')
-        else:
+            heading, _, block = block.partition("\n")
+            out.append(f'<h3 style="{H_STYLE}">{_inline(heading.lstrip("#").strip())}</h3>')
+            block = block.strip()
+        if block:
             text = "<br/>".join(_inline(x.strip()) for x in block.splitlines())
             out.append(f'<p style="{P_STYLE}">{text}</p>')
     if article.references:

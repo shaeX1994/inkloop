@@ -29,6 +29,7 @@ from inkloop.config import (
 from inkloop.core.article import ArticleError, parse_article
 from inkloop.core.cover import find_songti
 from inkloop.core.daily import (
+    Busy,
     DailyResult,
     approve_review,
     next_topic,
@@ -350,7 +351,7 @@ def cmd_review_approve(args: argparse.Namespace) -> int:
     try:
         reviewed = parse_article(Path(args.file).read_text(encoding="utf-8"))
         approve_review(workspace_path(), args.day, reviewed)
-    except (OSError, ValueError, ArticleError) as e:
+    except (OSError, ValueError, ArticleError, Busy) as e:
         log.error("无法批准审稿：%s", e)  # noqa: TRY400 - 输入错误只需可读提示
         return 1
     return _store_approved(args.day)
@@ -366,7 +367,7 @@ def _resolve_pending(args: argparse.Namespace, *, upload: bool) -> int:
     kind = "封面素材" if upload else "公众号草稿"
     try:
         resolve(workspace_path(), args.day, args.media_id, confirmed_absent=args.confirmed_absent)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, Busy) as e:
         log.error("%s对账失败：%s", kind, e)  # noqa: TRY400 - 输入错误只需可读提示
         return 1
     log.info("%s对账已记录；需要时运行 draft-retry", kind)
