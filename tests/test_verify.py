@@ -44,6 +44,7 @@ def test_main_aggregates_failures(
 def test_main_fast_skips_tests(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setattr(verify, "_has_base", lambda: False)
     monkeypatch.setattr(verify, "STATIC_CHECKS", [("甲", OK)])
     monkeypatch.setattr(verify, "TEST_CHECK", ("丙", FAIL))
     monkeypatch.setattr(verify.shutil, "which", lambda _: None)
