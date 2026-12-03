@@ -45,11 +45,12 @@ uv run inkloop doctor         # 自检配置（不输出密钥）
 
 - 不直接推 main。分支命名 `feat/…`、`fix/…`、`ci/…`、`docs/…`，一个 PR 只做一件事。
 - 合并 main 的必要条件：ruff、mypy、pytest（Linux + Windows）、gitleaks + 个人数据守卫、CodeQL、
-  CodeRabbit approve、所有审查讨论已解决。全部通过后自动 squash 合并。
+  一位独立审查者批准、所有审查讨论已解决。CodeRabbit 符合风险阈值时自动批准；超过阈值时
+  由其他独立审查者批准，PR 作者不能自批。全部通过后自动 squash 合并。
 - 开 PR 后启用自动合并；CodeRabbit 提出的问题修复后再推送，不要用
   `@coderabbitai approve` 绕过审查。
 - 编码 agent 提交前检查完整 diff 和验证结果；审查发现的缺陷写成回归测试。
-- 被审查判为高风险、转人工审批的 PR，通知仓库所有者处理。
+- CodeRabbit 不自动批准、需要独立审批的 PR，通知仓库所有者处理。
 - commit message 用中文，说明"为什么"。
 
 ## 经验沉淀（每次合并后）

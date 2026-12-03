@@ -69,7 +69,8 @@ uv run python scripts/verify.py --fast   # 只做静态检查
 开发 agent 提交前检查完整 diff 与验证结果；CodeRabbit 依据 [`docs/principles.md`](docs/principles.md) 审查。审查意见中的缺陷要落实为回归测试。
 
 规则：
-- CodeRabbit 审查通过后自动 approve，这是合并必需的那 1 个 approval；有新提交时旧 approval 失效，重新审查。
-- 合并风险高于 moderate 的 PR，以及触碰密钥/CI 配置且风险高于 low 的 PR，CodeRabbit 不自动批准，需要独立审批；不能用作者账号批准自己的 PR。
+- 合并需要 1 个独立审批；CodeRabbit 符合风险阈值时自动 approve。新提交会使旧审批失效，需要重新审查。
+- 合并风险高于 moderate 的 PR，以及触碰密钥/CI 配置且风险高于 low 的 PR，CodeRabbit 不自动批准，
+  改由其他独立审查者批准；PR 作者不能自批。
 - 作者不能用 `@coderabbitai approve` 绕过审查（`allow_author_approval: false`）。
 - 仓库 star 数少于 10 时 CodeRabbit 需要手动触发，开 PR 后评论 `@coderabbitai review`。
