@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 if sys.platform == "win32":
@@ -128,7 +129,7 @@ def mark_claimed_topic_done(topics_file: Path, day: str, note: str) -> bool:
     for i, line in enumerate(lines):
         if marker not in line:
             continue
-        if "- [x]" in line:
+        if line.strip().startswith("- [x]"):
             return True
         if not TOPIC_LINE.match(line.strip()):
             return False
@@ -482,7 +483,12 @@ def retry_approved(
 
 
 def resolve_upload(
-    workspace: Path, day: str, media_id: str | None, *, confirmed_absent: bool = False
+    workspace: Path,
+    day: str,
+    media_id: str | None,
+    attempt_id: str,
+    *,
+    confirmed_absent: bool = False,
 ) -> None:
     """人工核对永久素材后记录 ID，或确认远端不存在后允许重试。"""
     day = _checked_day(day)
@@ -494,11 +500,20 @@ def resolve_upload(
         state = State(workspace / "out" / day)
         if not state.get("review_approved") or not state.get("upload_pending"):
             raise ArticleError("该任务没有待核对的封面上传")
-        state.update({"thumb_media_id": media_id, "upload_pending": False})
+        if not attempt_id or attempt_id != state.data.get("upload_attempt_id", "legacy"):
+            raise ArticleError("封面上传尝试 ID 与当前待核对记录不一致")
+        state.update(
+            {"thumb_media_id": media_id, "upload_pending": False, "upload_attempt_id": None}
+        )
 
 
 def resolve_draft(
-    workspace: Path, day: str, media_id: str | None, *, confirmed_absent: bool = False
+    workspace: Path,
+    day: str,
+    media_id: str | None,
+    attempt_id: str,
+    *,
+    confirmed_absent: bool = False,
 ) -> None:
     """人工核对草稿后记录 ID，或确认远端不存在后允许重试。"""
     day = _checked_day(day)
@@ -510,7 +525,9 @@ def resolve_draft(
         state = State(workspace / "out" / day)
         if not state.get("review_approved") or not state.get("draft_pending"):
             raise ArticleError("该任务没有待核对的草稿提交")
-        state.update({"draft_media_id": media_id, "draft_pending": False})
+        if not attempt_id or attempt_id != state.data.get("draft_attempt_id", "legacy"):
+            raise ArticleError("草稿提交尝试 ID 与当前待核对记录不一致")
+        state.update({"draft_media_id": media_id, "draft_pending": False, "draft_attempt_id": None})
 
 
 def _cover_and_publish(
@@ -523,6 +540,8 @@ def _cover_and_publish(
     author: str,
 ) -> DailyResult | None:
     """返回 None 表示草稿已在草稿箱；否则返回失败结果（产物已留在本地）。"""
+    if state.get("draft_media_id"):
+        return None
     cover = state.dir / "cover.jpg"
     if state.get("cover_phrase") != article.cover_phrase or not is_valid_jpeg(cover):
         try:
@@ -531,8 +550,6 @@ def _cover_and_publish(
             state.set("last_error", str(e))
             return DailyResult("failed", f"封面生成失败：{e}", state.dir)
         state.set("cover_phrase", article.cover_phrase)
-    if state.get("draft_media_id"):
-        return None
     if publisher is None:
         return DailyResult("failed", "未配置公众号密钥，文章和封面已存在本地", state.dir)
     try:
@@ -550,7 +567,13 @@ def _cover_and_publish(
             status = "needs_reconciliation"
         else:
             status = "failed"
-        return DailyResult(status, f"存草稿失败：{error}。文章与封面在 {state.dir}", state.dir)
+        pending_id = state.get("upload_attempt_id") or state.get("draft_attempt_id")
+        attempt = (
+            f"；待核对尝试 ID：{pending_id or 'legacy'}" if status == "needs_reconciliation" else ""
+        )
+        return DailyResult(
+            status, f"存草稿失败：{error}{attempt}。文章与封面在 {state.dir}", state.dir
+        )
     return None
 
 
@@ -560,22 +583,26 @@ def _publish(
     if not state.get("thumb_media_id"):
         if state.get("upload_pending"):
             raise PublicationUncertain("封面上传结果未知，请先核对永久素材，避免重复上传")
-        state.set("upload_pending", True)
+        state.update({"upload_pending": True, "upload_attempt_id": uuid4().hex})
         try:
             image_id = publisher.upload_image(cover)
         except DefiniteWriteFailure:
-            state.set("upload_pending", False)
+            state.update({"upload_pending": False, "upload_attempt_id": None})
             raise
-        state.update({"thumb_media_id": image_id, "upload_pending": False})
+        state.update(
+            {"thumb_media_id": image_id, "upload_pending": False, "upload_attempt_id": None}
+        )
     if state.get("draft_pending"):
         # 上次提交结果未知（超时或进程退出）：先对账，查不到才重新提交
         found = publisher.find_draft(article.title, str(state.get("thumb_media_id")))
         if found:
             log.info("草稿箱里已有这篇，补记 media_id")
-            state.update({"draft_media_id": found, "draft_pending": False})
+            state.update(
+                {"draft_media_id": found, "draft_pending": False, "draft_attempt_id": None}
+            )
             return
         raise PublicationUncertain("草稿提交结果未知，自动对账未找到，需确认后再重试")
-    state.set("draft_pending", True)
+    state.update({"draft_pending": True, "draft_attempt_id": uuid4().hex})
     try:
         media_id = publisher.add_draft(
             {
@@ -589,6 +616,6 @@ def _publish(
             }
         )
     except DefiniteWriteFailure:
-        state.set("draft_pending", False)
+        state.update({"draft_pending": False, "draft_attempt_id": None})
         raise
-    state.update({"draft_media_id": media_id, "draft_pending": False})
+    state.update({"draft_media_id": media_id, "draft_pending": False, "draft_attempt_id": None})

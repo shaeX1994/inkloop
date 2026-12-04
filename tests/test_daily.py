@@ -26,6 +26,7 @@ from inkloop.core.article import (
 )
 from inkloop.core.daily import (
     approve_review,
+    mark_claimed_topic_done,
     mark_topic_done,
     next_topic,
     publish_approved,
@@ -303,6 +304,11 @@ def test_daily_end_to_end_and_idempotent(tmp_path: Path) -> None:
     assert publish_approved(ws, "2026-12-02", pub).status == "failed"
     _approve(ws)
     assert publish_approved(ws, "2026-12-02", pub).status == "done"
+    state = _state(ws)
+    assert state["upload_pending"] is False
+    assert state["upload_attempt_id"] is None
+    assert state["draft_pending"] is False
+    assert state["draft_attempt_id"] is None
     assert pub.drafts[0]["thumb_media_id"] == "thumb-1"
     assert pub.uploads == 1
     with Image.open(ws / "out/2026-12-02/cover.jpg") as cover:
@@ -389,7 +395,7 @@ def test_manual_draft_reconciliation_allows_safe_completion(tmp_path: Path) -> N
     _run(ws)
     _approve(ws)
     publish_approved(ws, "2026-12-02", FakePublisher(uncertain=True))
-    resolve_draft(ws, "2026-12-02", "draft-found")
+    resolve_draft(ws, "2026-12-02", "draft-found", _state(ws)["draft_attempt_id"])
     pub = FakePublisher()
     assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert pub.drafts == []
@@ -408,9 +414,100 @@ def test_unknown_image_upload_needs_manual_reconciliation(tmp_path: Path) -> Non
     pub = FakePublisher()
     assert publish_approved(ws, "2026-12-02", pub).status == "needs_reconciliation"
     assert pub.uploads == 0
-    resolve_upload(ws, "2026-12-02", "thumb-1")
+    resolve_upload(ws, "2026-12-02", "thumb-1", _state(ws)["upload_attempt_id"])
     assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert pub.uploads == 0
+
+
+@pytest.mark.parametrize("stage", ["upload", "draft"])
+def test_stale_resolution_cannot_clear_new_attempt(tmp_path: Path, stage: str) -> None:
+    class UncertainPublisher(FakePublisher):
+        def upload_image(self, path: Path) -> str:
+            if stage == "upload":
+                assert _state(ws)["upload_pending"] is True
+                assert _state(ws)["upload_attempt_id"]
+                raise TimeoutError("响应丢失")
+            return super().upload_image(path)
+
+        def add_draft(self, article: dict[str, Any]) -> str:
+            if stage == "draft":
+                assert _state(ws)["draft_pending"] is True
+                assert _state(ws)["draft_attempt_id"]
+                raise TimeoutError("响应丢失")
+            return super().add_draft(article)
+
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    pending_key = f"{stage}_pending"
+    attempt_key = f"{stage}_attempt_id"
+    resolve = resolve_upload if stage == "upload" else resolve_draft
+    assert publish_approved(ws, "2026-12-02", UncertainPublisher()).status == "needs_reconciliation"
+    attempt_a = _state(ws)[attempt_key]
+    resolve(ws, "2026-12-02", None, attempt_a, confirmed_absent=True)
+    cleared = _state(ws)
+    assert cleared[pending_key] is False
+    assert cleared[attempt_key] is None
+
+    assert publish_approved(ws, "2026-12-02", UncertainPublisher()).status == "needs_reconciliation"
+    attempt_b = _state(ws)[attempt_key]
+    assert attempt_b != attempt_a
+    with pytest.raises(ArticleError, match="尝试 ID"):
+        resolve(ws, "2026-12-02", "remote-old", attempt_a)
+    assert _state(ws)[pending_key] is True
+    assert _state(ws)[attempt_key] == attempt_b
+    resolve(ws, "2026-12-02", "remote-current", attempt_b)
+    assert _state(ws)[pending_key] is False
+    assert _state(ws)[attempt_key] is None
+
+
+@pytest.mark.parametrize("stage", ["upload", "draft"])
+def test_legacy_pending_can_be_resolved_without_clearing_new_attempt(
+    tmp_path: Path, stage: str
+) -> None:
+    class UncertainImage(FakePublisher):
+        def upload_image(self, path: Path) -> str:
+            raise TimeoutError("响应丢失")
+
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    publisher = UncertainImage() if stage == "upload" else FakePublisher(uncertain=True)
+    assert publish_approved(ws, "2026-12-02", publisher).status == "needs_reconciliation"
+    state = _state(ws)
+    state.pop(f"{stage}_attempt_id", None)
+    (ws / "out/2026-12-02/state.json").write_text(json.dumps(state), encoding="utf-8")
+    resolve = resolve_upload if stage == "upload" else resolve_draft
+    resolve(ws, "2026-12-02", None, "legacy", confirmed_absent=True)
+    assert _state(ws)[f"{stage}_pending"] is False
+    assert _state(ws)[f"{stage}_attempt_id"] is None
+    assert publish_approved(ws, "2026-12-02", publisher).status == "needs_reconciliation"
+    current = _state(ws)[f"{stage}_attempt_id"]
+    with pytest.raises(ArticleError, match="尝试 ID"):
+        resolve(ws, "2026-12-02", "remote-old", "legacy")
+    assert _state(ws)[f"{stage}_pending"] is True
+    assert _state(ws)[f"{stage}_attempt_id"] == current
+
+
+@pytest.mark.parametrize("stage", ["upload", "draft"])
+def test_definite_write_failure_clears_attempt(tmp_path: Path, stage: str) -> None:
+    class DefiniteFailure(FakePublisher):
+        def upload_image(self, path: Path) -> str:
+            if stage == "upload":
+                raise WeChatError(48001, "api unauthorized", "material/add_material")
+            return super().upload_image(path)
+
+        def add_draft(self, article: dict[str, Any]) -> str:
+            if stage == "draft":
+                raise WeChatError(48001, "api unauthorized", "draft/add")
+            return super().add_draft(article)
+
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    assert publish_approved(ws, "2026-12-02", DefiniteFailure()).status == "failed"
+    assert _state(ws)[f"{stage}_pending"] is False
+    assert _state(ws)[f"{stage}_attempt_id"] is None
 
 
 @pytest.mark.parametrize("stage", ["upload", "draft"])
@@ -462,6 +559,26 @@ def test_missing_mark_is_completed_on_rerun(tmp_path: Path) -> None:
     assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert pub.drafts == []
     assert "- [x]" in (ws / "topics.md").read_text(encoding="utf-8")
+
+
+def test_completed_draft_can_mark_topic_without_regenerating_cover(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    assert publish_approved(ws, "2026-12-02", FakePublisher()).status == "done"
+    state = _state(ws)
+    state["topic_marked"] = False
+    (ws / "out/2026-12-02/state.json").write_text(json.dumps(state), encoding="utf-8")
+    (ws / "out/2026-12-02/cover.jpg").unlink()
+    assert publish_approved(ws, "2026-12-02", FakePublisher()).status == "done"
+    assert _state(ws)["topic_marked"] is True
+
+
+def test_claimed_topic_checkbox_ignores_topic_text(tmp_path: Path) -> None:
+    topics = tmp_path / "topics.md"
+    topics.write_text("- [ ] 题目包含 - [x] 字样 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8")
+    assert mark_claimed_topic_done(topics, "2026-12-02", "已存草稿")
+    assert topics.read_text(encoding="utf-8").startswith("- [x] 题目包含 - [x]")
 
 
 def test_missing_topic_file_does_not_mark_done(tmp_path: Path) -> None:

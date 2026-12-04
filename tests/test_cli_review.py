@@ -48,17 +48,38 @@ def test_upload_resolve_requires_explicit_remote_result(
     seen: dict[str, Any] = {}
     monkeypatch.setattr(cli, "workspace_path", lambda: tmp_path)
 
-    def resolve(workspace: Path, day: str, media_id: str | None, *, confirmed_absent: bool) -> None:
-        seen.update(workspace=workspace, day=day, media_id=media_id, absent=confirmed_absent)
+    def resolve(
+        workspace: Path, day: str, media_id: str | None, attempt_id: str, *, confirmed_absent: bool
+    ) -> None:
+        seen.update(
+            workspace=workspace,
+            day=day,
+            media_id=media_id,
+            attempt_id=attempt_id,
+            absent=confirmed_absent,
+        )
 
     monkeypatch.setattr(cli, "resolve_upload", resolve)
-    assert cli.main(["upload-resolve", "2026-12-03", "--confirmed-absent"]) == 0
+    assert (
+        cli.main(
+            ["upload-resolve", "2026-12-03", "--attempt-id", "attempt-a", "--confirmed-absent"]
+        )
+        == 0
+    )
     assert seen == {
         "workspace": tmp_path,
         "day": "2026-12-03",
         "media_id": None,
+        "attempt_id": "attempt-a",
         "absent": True,
     }
+
+
+@pytest.mark.parametrize("command", ["upload-resolve", "draft-resolve"])
+def test_resolve_requires_attempt_id(command: str) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main([command, "2026-12-03", "--confirmed-absent"])
+    assert exc.value.code == 2
 
 
 def test_review_commands_report_busy_without_traceback(
@@ -73,7 +94,12 @@ def test_review_commands_report_busy_without_traceback(
     monkeypatch.setattr(cli, "approve_review", busy)
     monkeypatch.setattr(cli, "resolve_upload", busy)
     assert cli.main(["review-approve", "2026-12-03", "--file", str(reviewed)]) == 1
-    assert cli.main(["upload-resolve", "2026-12-03", "--confirmed-absent"]) == 1
+    assert (
+        cli.main(
+            ["upload-resolve", "2026-12-03", "--attempt-id", "attempt-a", "--confirmed-absent"]
+        )
+        == 1
+    )
     output = capsys.readouterr().err
     assert "另一个任务正在运行" in output
     assert "Traceback" not in output

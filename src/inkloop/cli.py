@@ -522,7 +522,13 @@ def _resolve_pending(args: argparse.Namespace, *, upload: bool) -> int:
     resolve = resolve_upload if upload else resolve_draft
     kind = "封面素材" if upload else "公众号草稿"
     try:
-        resolve(workspace_path(), args.day, args.media_id, confirmed_absent=args.confirmed_absent)
+        resolve(
+            workspace_path(),
+            args.day,
+            args.media_id,
+            args.attempt_id,
+            confirmed_absent=args.confirmed_absent,
+        )
     except (OSError, ValueError, Busy) as e:
         log.error("%s对账失败：%s", kind, e)  # noqa: TRY400 - 输入错误只需可读提示
         return 1
@@ -562,6 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         reconcile = sub.add_parser(name, help="人工核对远端结果并解除待确认状态")
         reconcile.add_argument("day", help="稿件日期，YYYY-MM-DD")
+        reconcile.add_argument("--attempt-id", required=True, help="当前待核对尝试 ID")
         choice = reconcile.add_mutually_exclusive_group(required=True)
         choice.add_argument("--media-id", help="远端确实存在时记录其 media_id")
         choice.add_argument("--confirmed-absent", action="store_true", help="已确认远端不存在")
