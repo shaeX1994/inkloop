@@ -57,26 +57,166 @@ def test_daily_wires_clients_and_maps_status(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize(
-    ("status", "rc"),
-    [("failed", 2), ("already_done", 0), ("awaiting_review", 0), ("review_backlog", 0)],
+    ("status", "rc", "alert_count"),
+    [
+        ("failed", 2, 1),
+        ("already_done", 0, 0),
+        ("awaiting_review", 0, 0),
+        ("review_backlog", 0, 1),
+    ],
 )
-def test_daily_exit_codes(monkeypatch: pytest.MonkeyPatch, status: str, rc: int) -> None:
+def test_daily_exit_codes(
+    monkeypatch: pytest.MonkeyPatch, status: str, rc: int, alert_count: int
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
     monkeypatch.setattr(cli, "run_daily", lambda *a, **k: DailyResult(status, "m"))
     assert cli.main(["daily"]) == rc
+    assert len(sent) == alert_count
 
 
 def test_daily_crash_returns_1(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+
     def boom(*_: Any, **__: Any) -> DailyResult:
         raise RuntimeError("x")
 
     monkeypatch.setattr(cli, "run_daily", boom)
     assert cli.main(["daily"]) == 1
+    assert len(sent) == 1
+    assert "无人值守" in sent[0]["message"]
+
+
+def test_daily_retry_crash_sends_alert(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+
+    def retry_boom(*_: Any, **__: Any) -> list[DailyResult]:
+        raise RuntimeError("retry")
+
+    monkeypatch.setattr(cli, "retry_approved", retry_boom)
+    assert cli.main(["daily"]) == 1
+    assert len(sent) == 1
+    assert "无人值守" in sent[0]["message"]
+
+
+def test_daily_failure_deduplicates_sends_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "run_daily", lambda *a, **k: DailyResult("failed", "x"))
+    assert cli.main(["daily"]) == 2
+    assert cli.main(["daily"]) == 2
+    assert len(sent) == 1
+
+
+def test_daily_retry_two_same_day_out_dirs_alert_each(
+    monkeypatch: pytest.MonkeyPatch, workspace_dir: Path
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+
+    out_dir_1 = Path("out/2025-01-01/article-one")
+    out_dir_2 = Path("out/2025-01-01/article-two")
+
+    def fake_retry(*args: Any, **kwargs: Any) -> list[DailyResult]:
+        return [
+            DailyResult(status="failed", message="bad-1", out_dir=out_dir_1),
+            DailyResult(status="failed", message="bad-2", out_dir=out_dir_2),
+        ]
+
+    monkeypatch.setattr(cli, "retry_approved", fake_retry)
+    # 让 daily 主流程正常结束，只观察 retry 告警
+    monkeypatch.setattr(cli, "run_daily", lambda *a, **k: DailyResult("done", "ok"))
+
+    assert cli.main(["daily"]) == 2  # retry_failed=True
+    assert len(sent) == 2
+    keys = [item["key"] for item in sent]
+    assert keys[0] != keys[1]
+    assert "article-one" in keys[0] or "article-one" in keys[1]
+    assert "article-two" in keys[0] or "article-two" in keys[1]
+
+    # 第二次执行：同一事件不再发送
+    assert cli.main(["daily"]) == 2
+    assert len(sent) == 2
 
 
 def test_daily_requires_openai_section() -> None:
     p = Path(cli.secrets_path())
     p.write_text('[gemini]\napi_key = "g-key"\n', encoding="utf-8")
     assert cli.main(["daily"]) == 1
+
+
+def test_daily_missing_model_alerts_when_feishu_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+    Path(cli.secrets_path()).write_text(
+        '[gemini]\napi_key = "g-key"\n[feishu]\napp_id = "cli-test"\napp_secret = "f-secret"\n',
+        encoding="utf-8",
+    )
+    assert cli.main(["daily"]) == 1
+    assert len(sent) == 1
+    assert "缺少模型配置" in sent[0]["message"]
 
 
 def test_daily_bad_settings_returns_1(workspace_dir: Path) -> None:

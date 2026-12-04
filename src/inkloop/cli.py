@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -48,6 +49,14 @@ log = logging.getLogger("inkloop")
 def _out(text: str) -> None:
     """CLI 输出统一走脱敏。"""
     print(redact(text))
+
+
+def _safe_article_id(out_dir: Path | None) -> str | None:
+    """从 out_dir 提取安全、稳定的稿件标识，只保留安全的 ASCII 字符。"""
+    if out_dir is None:
+        return None
+    token = re.sub(r"[^A-Za-z0-9_-]", "_", out_dir.name).strip("_")[:64]
+    return token or None
 
 
 def cmd_doctor(_: argparse.Namespace) -> int:
@@ -203,6 +212,10 @@ def cmd_preflight(_: argparse.Namespace) -> int:
     return 0 if all(ok for ok, _ in checks) else 1
 
 
+# 这些状态表示今日任务正常结束或无需告警，不应触发无人值守失败告警。
+_NON_ALERT_STATUSES = frozenset({"done", "already_done", "awaiting_review", "busy", "no_topic"})
+
+
 def cmd_daily(_: argparse.Namespace) -> int:
     """每日任务，可重复执行。"""
     try:
@@ -216,13 +229,33 @@ def cmd_daily(_: argparse.Namespace) -> int:
         )
         retry_failed = False
         for retry in retries:
-            retry_failed |= _report_publish_result(retry, settings, secrets) != 0
+            article_id = _safe_article_id(retry.out_dir)
+            retry_failed |= (
+                _report_publish_result(retry, settings, secrets, article_id=article_id) != 0
+            )
     except Exception:
         log.exception("重试已审核稿异常退出")
+        _alert_unattended_failure(settings, secrets, "retry", "exception")
         return 1
+
     if secrets.gemini is None or secrets.openai is None:
-        log.error("secrets.toml 需要 [gemini] 和 [openai] 两段")
+        missing_sections = []
+        if secrets.gemini is None:
+            missing_sections.append("gemini")
+        if secrets.openai is None:
+            missing_sections.append("openai")
+        missing_text = "、".join(missing_sections)
+        log.error("secrets.toml 缺少模型配置：%s", missing_text)
+        if secrets.feishu is not None and settings.feishu.alert_receive_id is not None:
+            _alert_unattended_failure(
+                settings,
+                secrets,
+                "config",
+                "missing_model",
+                display_detail="缺少模型配置",
+            )
         return 1
+
     try:
         writer = GeminiWriter(
             secrets.gemini.api_key, settings.gemini.writer_model, secrets.gemini.base_url
@@ -245,18 +278,29 @@ def cmd_daily(_: argparse.Namespace) -> int:
         )
     except Exception:
         log.exception("每日任务异常退出")
+        _alert_unattended_failure(settings, secrets, "daily", "exception")
         return 1
     ok = {"done", "already_done", "awaiting_review", "review_backlog", "no_topic", "busy"}
-    level = logging.INFO if result.status in ok else logging.ERROR
-    log.log(level, "[%s] %s", result.status, result.message)
     if result.status == "review_backlog":
         _alert_review_backlog(settings, secrets)
+    if result.status not in ok:
+        _alert_unattended_failure(settings, secrets, "daily", result.status)
+    level = logging.INFO if result.status in ok else logging.ERROR
+    log.log(level, "[%s] %s", result.status, result.message)
     return 0 if level == logging.INFO and not retry_failed else 2
 
 
 def _store_approved(day: str) -> int:
     try:
         settings, secrets = load_settings(), load_secrets()
+    except ConfigError as e:
+        log.error("无法存入已审核稿：%s", e)  # noqa: TRY400 - 配置错误只需可读提示
+        return 1
+    except ValueError as e:
+        log.error("无法存入已审核稿：%s", e)  # noqa: TRY400 - 输入错误只需可读提示
+        return 1
+
+    try:
         result = publish_approved(
             workspace_path(), day, _wechat_client(secrets, settings), author=settings.wechat.author
         )
@@ -265,16 +309,71 @@ def _store_approved(day: str) -> int:
         return 1
     except Exception:
         log.exception("存入已审核稿异常退出")
+        _alert_unattended_failure(settings, secrets, "publish", "exception", task_date=day)
         return 1
-    return _report_publish_result(result, settings, secrets)
+    return _report_publish_result(result, settings, secrets, day=day)
 
 
-def _report_publish_result(result: DailyResult, settings: Settings, secrets: Secrets) -> int:
+def _report_publish_result(
+    result: DailyResult,
+    settings: Settings,
+    secrets: Secrets,
+    *,
+    day: str | None = None,
+    article_id: str | None = None,
+) -> int:
     if result.status == "ip_unlisted":
         _alert_ip_unlisted(settings, secrets)
-    level = logging.INFO if result.status in {"done", "already_done"} else logging.ERROR
+        level = logging.ERROR
+        log.log(level, "[%s] %s", result.status, result.message)
+        return 2
+
+    if result.status in _NON_ALERT_STATUSES:
+        level = logging.INFO
+    else:
+        _alert_unattended_failure(
+            settings, secrets, "publish", result.status, task_date=day, article_id=article_id
+        )
+        level = logging.ERROR
+
     log.log(level, "[%s] %s", result.status, result.message)
     return 0 if level == logging.INFO else 2
+
+
+def _alert_unattended_failure(
+    settings: Settings,
+    secrets: Secrets,
+    category: str,
+    detail: str,
+    *,
+    task_date: str | None = None,
+    display_detail: str | None = None,
+    article_id: str | None = None,
+) -> None:
+    """无人值守普通失败告警：稳定事件键按事件逐条去重，发送失败只记录不改变任务结果。"""
+    if secrets.feishu is None or settings.feishu.alert_receive_id is None:
+        log.error("无人值守失败但飞书告警未配置，跳过发送")
+        return
+    today = datetime.now(ZoneInfo(settings.schedule.timezone)).date().isoformat()
+    event_date = task_date or today
+    event_key = f"{category}:{event_date}:{detail}"
+    if article_id:
+        event_key = f"{event_key}:{article_id}"
+    displayed_detail = display_detail if display_detail is not None else detail
+    message = f"inkloop：无人值守任务失败（{category}），日期 {event_date}，状态 {displayed_detail}"
+    if article_id:
+        message += f"，稿件 {article_id}"
+    message += "。请检查配置或 API。"
+    try:
+        _send_alert_once(
+            settings,
+            secrets,
+            marker_name=".unattended_failure_alert.json",
+            event_key=event_key,
+            message=message,
+        )
+    except Exception:
+        log.exception("飞书无人值守失败告警发送失败")
 
 
 def _alert_ip_unlisted(settings: Settings, secrets: Secrets) -> None:
@@ -323,7 +422,11 @@ def _send_alert_once(
     target = settings.feishu.alert_receive_id
     if secrets.feishu is None or target is None:
         raise ConfigError("飞书告警未配置")
-    marker = workspace_path() / "out" / marker_name
+
+    digest = hashlib.sha256(f"{marker_name}:{event_key}".encode()).hexdigest()[:16]
+    marker_dir = workspace_path() / "out" / "alert-markers"
+    marker = marker_dir / f"{digest}.json"
+
     if marker.is_file():
         try:
             previous = json.loads(marker.read_text(encoding="utf-8"))
@@ -331,6 +434,7 @@ def _send_alert_once(
             previous = None
         if isinstance(previous, dict) and previous.get("event_key") == event_key:
             return
+
     notifier = FeishuNotifier(secrets.feishu.app_id, secrets.feishu.app_secret)
     message_id = notifier.send_text(
         target,
@@ -338,8 +442,8 @@ def _send_alert_once(
         message,
         event_key=event_key,
     )
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    temp = marker.with_suffix(".tmp")
+    marker_dir.mkdir(parents=True, exist_ok=True)
+    temp = marker.with_name(f".{marker.name}.tmp")
     temp.write_text(
         json.dumps({"event_key": event_key, "message_id": message_id}), encoding="utf-8"
     )
