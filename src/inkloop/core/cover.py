@@ -1,4 +1,4 @@
-"""封面：米色底 + 宋体大字短语 + 地点小字。尺寸为公众号头条封面 2.35:1。"""
+"""封面：米色底 + 思源宋体大字短语 + 地点小字。尺寸为公众号头条封面 2.35:1。"""
 
 from __future__ import annotations
 
@@ -16,20 +16,25 @@ INK = (43, 38, 33)
 ACCENT = (163, 62, 45)
 TITLE_SIZE, TITLE_MIN_SIZE, TITLE_STEP = 96, 40, 4
 
-SONGTI_CANDIDATES = [
-    # Windows
-    "C:/Windows/Fonts/simsun.ttc",
-    "C:/Windows/Fonts/STSONG.TTF",
-    "C:/Windows/Fonts/simsunb.ttf",
-    # macOS / Linux 兜底
-    "/System/Library/Fonts/Supplemental/Songti.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
-    "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+# 默认封面字体必须是思源宋体（Source Han Serif CN）。绝不回退到 SimSun/STSong/Noto，
+# 否则即使本机装了思源宋体也可能因为候选顺序选错字体。
+SOURCE_HAN_SERIF_CANDIDATES = [
+    # Windows（常规字重优先；如有 Bold/Light 也可作候选，但 family 仍是思源宋体）
+    "C:/Windows/Fonts/SourceHanSerifCN-Regular.otf",
+    "C:/Windows/Fonts/SourceHanSerifCN-Regular.ttc",
+    "C:/Windows/Fonts/SourceHanSerifCN-Bold.otf",
+    # macOS
+    "/System/Library/Fonts/Supplemental/SourceHanSerifCN-Regular.otf",
+    "/Library/Fonts/SourceHanSerifCN-Regular.otf",
+    # Linux 常见安装路径
+    "/usr/share/fonts/opentype/source-han-serif/SourceHanSerifCN-Regular.otf",
+    "/usr/share/fonts/truetype/source-han-serif/SourceHanSerifCN-Regular.otf",
+    "/usr/local/share/fonts/source-han-serif/SourceHanSerifCN-Regular.otf",
 ]
 
 
 def find_songti() -> Path | None:
-    for c in SONGTI_CANDIDATES:
+    for c in SOURCE_HAN_SERIF_CANDIDATES:
         p = Path(c)
         if p.is_file():
             return p
@@ -57,7 +62,9 @@ def make_cover(phrase: str, place: str, out: Path, font_path: Path | None = None
     """生成封面。找不到中文字体就报错：默认字体没有汉字字形，画出来是方框。"""
     font_path = font_path or find_songti()
     if font_path is None:
-        raise CoverError(f"没有找到宋体字体（{sys.platform}），请安装宋体或思源宋体")
+        raise CoverError(
+            f"没有找到思源宋体（Source Han Serif CN）（{sys.platform}），请安装思源宋体 CN"
+        )
     img = Image.new("RGB", SIZE, BG)
     draw = ImageDraw.Draw(img)
 

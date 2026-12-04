@@ -593,7 +593,7 @@ def test_missing_font_fails_without_upload(tmp_path: Path, monkeypatch: pytest.M
     _approve(ws)
     r = publish_approved(ws, "2026-12-02", pub)
     assert r.status == "failed"
-    assert "字体" in r.message
+    assert "思源宋体" in r.message
     assert pub.uploads == 0
 
 
