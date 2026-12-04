@@ -52,8 +52,10 @@ def _font(path: Path, size: int) -> ImageFont.FreeTypeFont:
 def is_valid_jpeg(path: Path) -> bool:
     try:
         with Image.open(path) as im:
-            im.verify()
-            return im.format == "JPEG"
+            if im.format != "JPEG":
+                return False
+            im.load()
+            return True
     except (OSError, SyntaxError):
         return False
 
