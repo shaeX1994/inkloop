@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from PIL import ImageFont
+
 from inkloop import __version__
 from inkloop.adapters.feishu import FeishuNotifier, public_ip
 from inkloop.adapters.llm import GeminiWriter, OpenAIJudge
@@ -114,6 +116,28 @@ def cmd_wechat_check(_: argparse.Namespace) -> int:
 
 
 TASK_NAME = "inkloop-daily"
+_UV_DAILY = re.compile(
+    r'(?i)^(?:"[^"]*[\\/]uv(?:\.exe)?"|(?:[^\s"\\]+[\\/])*uv(?:\.exe)?)\s+run\s+inkloop\s+daily$'
+)
+
+
+def _runs_daily(command: str, arguments: str) -> bool:
+    executable = Path(command.strip().strip('"').replace("\\", "/")).name.lower()
+    args = arguments.strip()
+    if executable in {"inkloop", "inkloop.exe"}:
+        return args == "daily"
+    if executable in {"uv", "uv.exe"}:
+        return args == "run inkloop daily"
+    if executable in {"cmd", "cmd.exe"}:
+        match = re.fullmatch(r"(?is)/c\s+(.+)", args)
+        if match is None:
+            return False
+        shell_command = match.group(1)
+        return (
+            _UV_DAILY.fullmatch(shell_command) is not None
+            or _UV_DAILY.fullmatch(shell_command.strip('"')) is not None
+        )
+    return False
 
 
 def _check_schedule() -> tuple[bool, str]:
@@ -149,11 +173,7 @@ def _validate_schedule_xml(raw: bytes) -> tuple[bool, str]:
         return False, f"计划任务 {TASK_NAME} 没有启用的触发器"
     actions = root.findall("t:Actions/t:Exec", ns)
     if not any(
-        re.search(
-            r"\binkloop\b.*\bdaily\b",
-            f"{a.findtext('t:Command', '', ns)} {a.findtext('t:Arguments', '', ns)}",
-            re.IGNORECASE,
-        )
+        _runs_daily(a.findtext("t:Command", "", ns), a.findtext("t:Arguments", "", ns))
         for a in actions
     ):
         return False, f"计划任务 {TASK_NAME} 的动作不是 inkloop daily"
@@ -192,9 +212,15 @@ def cmd_preflight(_: argparse.Namespace) -> int:
             checks.append((True, f"公众号接口可用（草稿箱 {client.draft_count()} 篇）"))
         except Exception as e:  # noqa: BLE001 - 自检命令：任何失败都转成可读提示
             checks.append((False, f"公众号接口：{e}"))
-    checks.append(
-        (find_songti() is not None, "找到宋体字体" if find_songti() else "没有中文宋体，封面会失败")
-    )
+    font_path = find_songti()
+    font_ready = False
+    if font_path is not None:
+        try:
+            ImageFont.truetype(str(font_path), size=96)
+            font_ready = True
+        except OSError:
+            pass
+    checks.append((font_ready, "找到宋体字体" if font_ready else "没有可用的中文宋体，封面会失败"))
     ws = workspace_path()
     has_topic = next_topic(ws / "topics.md") is not None
     checks.append((has_topic, "有待写选题" if has_topic else "topics.md 里没有待写选题"))
@@ -229,10 +255,7 @@ def cmd_daily(_: argparse.Namespace) -> int:
         )
         retry_failed = False
         for retry in retries:
-            article_id = _safe_article_id(retry.out_dir)
-            retry_failed |= (
-                _report_publish_result(retry, settings, secrets, article_id=article_id) != 0
-            )
+            retry_failed |= _report_publish_result(retry, settings, secrets) != 0
     except Exception:
         log.exception("重试已审核稿异常退出")
         _alert_unattended_failure(settings, secrets, "retry", "exception")
@@ -265,6 +288,9 @@ def cmd_daily(_: argparse.Namespace) -> int:
         )
     except ValueError as e:
         log.error("模型接入配置不合法：%s", e)  # noqa: TRY400 - 配置错误给可读提示即可
+        _alert_unattended_failure(
+            settings, secrets, "config", "invalid_model", display_detail="模型接入配置不合法"
+        )
         return 1
     try:
         result = run_daily(
@@ -331,7 +357,6 @@ def _report_publish_result(
     secrets: Secrets,
     *,
     day: str | None = None,
-    article_id: str | None = None,
 ) -> int:
     if result.status == "ip_unlisted":
         _alert_ip_unlisted(settings, secrets)
@@ -342,8 +367,17 @@ def _report_publish_result(
     if result.status in _NON_ALERT_STATUSES:
         level = logging.INFO
     else:
+        out_dir = result.out_dir
+        out_name = out_dir.name if out_dir is not None else None
+        out_date = out_name if out_name and re.fullmatch(r"\d{4}-\d{2}-\d{2}", out_name) else None
+        parent_name = out_dir.parent.name if out_dir is not None else None
+        parent_date = (
+            parent_name if parent_name and re.fullmatch(r"\d{4}-\d{2}-\d{2}", parent_name) else None
+        )
+        task_date = day or out_date or parent_date
+        article_id = None if out_date else _safe_article_id(out_dir)
         _alert_unattended_failure(
-            settings, secrets, "publish", result.status, task_date=day, article_id=article_id
+            settings, secrets, "publish", result.status, task_date=task_date, article_id=article_id
         )
         level = logging.ERROR
 
@@ -434,7 +468,14 @@ def _send_alert_once(
     if secrets.feishu is None or target is None:
         raise ConfigError("飞书告警未配置")
 
-    digest = hashlib.sha256(f"{marker_name}:{event_key}".encode()).hexdigest()[:16]
+    identity = (
+        marker_name,
+        event_key,
+        secrets.feishu.app_id,
+        target,
+        settings.feishu.alert_receive_id_type,
+    )
+    digest = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()[:16]
     marker_dir = workspace_path() / "out" / "alert-markers"
     marker = marker_dir / f"{digest}.json"
 

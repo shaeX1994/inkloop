@@ -289,6 +289,73 @@ def test_send_alert_once_keeps_per_event_markers(
     assert sent[1]["key"] == "B"
 
 
+def test_send_alert_once_deduplicates_per_receiver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secrets = Secrets(feishu=FeishuSecrets(app_id="app-one", app_secret=SecretStr("secret")))
+    sent: list[tuple[str, str, str]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            self.app_id = app_id
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append((self.app_id, target, target_type))
+            return "om_test"
+
+    monkeypatch.setattr(cli, "workspace_path", lambda: tmp_path)
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    for app_id, target, target_type in [
+        ("app-one", "oc_one", "chat_id"),
+        ("app-one", "oc_one", "chat_id"),
+        ("app-one", "oc_two", "chat_id"),
+        ("app-one", "oc_two", "open_id"),
+        ("app-two", "oc_two", "open_id"),
+    ]:
+        settings = Settings(
+            gemini=GeminiSettings(writer_model="gemini-test"),
+            feishu=FeishuSettings(alert_receive_id=target, alert_receive_id_type=target_type),
+        )
+        secrets = Secrets(feishu=FeishuSecrets(app_id=app_id, app_secret=SecretStr("secret")))
+        cli._send_alert_once(
+            settings, secrets, marker_name="failure", event_key="same", message="x"
+        )
+    assert sent == [
+        ("app-one", "oc_one", "chat_id"),
+        ("app-one", "oc_two", "chat_id"),
+        ("app-one", "oc_two", "open_id"),
+        ("app-two", "oc_two", "open_id"),
+    ]
+
+
+def test_manual_and_scheduled_publish_failure_share_article_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(
+        gemini=GeminiSettings(writer_model="gemini-test"),
+        feishu=FeishuSettings(alert_receive_id="oc_test"),
+    )
+    secrets = Secrets(feishu=FeishuSecrets(app_id="cli_test", app_secret=SecretStr("secret")))
+    sent: list[str] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append(event_key)
+            return "om_test"
+
+    monkeypatch.setattr(cli, "workspace_path", lambda: tmp_path)
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    one = DailyResult("failed", "bad", tmp_path / "out" / "2025-01-01")
+    two = DailyResult("failed", "bad", tmp_path / "out" / "2025-01-02")
+    assert cli._report_publish_result(one, settings, secrets, day="2025-01-01") == 2
+    assert cli._report_publish_result(one, settings, secrets) == 2
+    assert cli._report_publish_result(two, settings, secrets) == 2
+    assert sent == ["publish:2025-01-01:failed", "publish:2025-01-02:failed"]
+
+
 def test_store_approved_generic_exception_alerts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

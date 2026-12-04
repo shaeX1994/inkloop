@@ -1,7 +1,9 @@
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import pytest
 
+from inkloop import cli
 from inkloop.cli import main
 from inkloop.redaction import clear_registered_secrets
 
@@ -60,3 +62,27 @@ def test_doctor_reports_config_errors(
 def test_command_is_required() -> None:
     with pytest.raises(SystemExit):
         main([])
+
+
+@pytest.mark.parametrize(
+    ("command", "arguments", "expected"),
+    [
+        ("cmd.exe", "/c echo uv run inkloop daily", False),
+        ("cmd.exe", "/c uv run inkloop daily", True),
+        ("cmd.exe", '/c "uv run inkloop daily"', True),
+        ("cmd.exe", '/c "C:\\tools\\uv.exe" run inkloop daily', True),
+        (r"C:\tools\uv.exe", "run inkloop daily", True),
+        (r"C:\tools\inkloop.exe", "daily", True),
+        ("cmd.exe", "uv run inkloop daily", False),
+    ],
+)
+def test_preflight_checks_scheduled_executable(
+    command: str, arguments: str, expected: bool
+) -> None:
+    raw = (
+        '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+        "<Triggers><CalendarTrigger/></Triggers><Settings><Enabled>true</Enabled></Settings>"
+        f"<Actions><Exec><Command>{escape(command)}</Command>"
+        f"<Arguments>{escape(arguments)}</Arguments></Exec></Actions></Task>"
+    ).encode()
+    assert cli._validate_schedule_xml(raw)[0] is expected

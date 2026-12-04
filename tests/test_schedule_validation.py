@@ -8,7 +8,7 @@ from inkloop import cli
 def _xml(*, task_enabled: bool = True, trigger_enabled: bool = True, daily: bool = True) -> bytes:
     task = "true" if task_enabled else "false"
     trigger = "true" if trigger_enabled else "false"
-    argument = "uv run inkloop daily" if daily else "uv run inkloop doctor"
+    argument = "/c uv run inkloop daily" if daily else "/c uv run inkloop doctor"
     return (
         '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
         f"<Triggers><CalendarTrigger><Enabled>{trigger}</Enabled></CalendarTrigger></Triggers>"

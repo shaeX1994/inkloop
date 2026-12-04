@@ -285,6 +285,39 @@ def test_daily_missing_model_alerts_when_feishu_configured(
     assert "缺少模型配置" in sent[0]["message"]
 
 
+@pytest.mark.parametrize("provider", ["gemini", "openai"])
+def test_daily_invalid_model_address_alerts_without_secret(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    sent: list[dict[str, str]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+    sec = Path(cli.secrets_path())
+    sec.write_text(
+        '[gemini]\napi_key = "g-key"\n'
+        + ('base_url = "http://private-gemini.example/secret"\n' if provider == "gemini" else "")
+        + '[openai]\napi_key = "o-key"\n'
+        + ('base_url = "http://private-openai.example/secret"\n' if provider == "openai" else "")
+        + '[feishu]\napp_id = "cli-test"\napp_secret = "f-secret"\n',
+        encoding="utf-8",
+    )
+    assert cli.main(["daily"]) == 1
+    assert cli.main(["daily"]) == 1
+    assert len(sent) == 1
+    assert sent[0]["key"].endswith(":invalid_model")
+    assert "模型接入配置不合法" in sent[0]["message"]
+    assert "private-" not in sent[0]["message"]
+
+
 def test_daily_bad_settings_returns_1(workspace_dir: Path) -> None:
     (workspace_dir / "settings.toml").write_text("[gemini]\n", encoding="utf-8")
     assert cli.main(["daily"]) == 1
@@ -506,8 +539,25 @@ def test_preflight_all_ok(monkeypatch: pytest.MonkeyPatch, workspace_dir: Path) 
     (workspace_dir / "topics.md").write_text("- [ ] 芒市\n", encoding="utf-8")
     monkeypatch.setattr(cli.WeChatClient, "draft_count", lambda self: 1)
     monkeypatch.setattr(cli, "find_songti", lambda: Path("f.ttc"))
+    monkeypatch.setattr(cli.ImageFont, "truetype", lambda *a, **k: object())
     monkeypatch.setattr(cli, "_check_schedule", lambda: (True, "计划任务已注册"))
     assert cli.main(["preflight"]) == 0
+
+
+def test_preflight_rejects_unloadable_cover_font(
+    monkeypatch: pytest.MonkeyPatch, workspace_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (workspace_dir / "topics.md").write_text("- [ ] 芒市\n", encoding="utf-8")
+    monkeypatch.setattr(cli.WeChatClient, "draft_count", lambda self: 1)
+    monkeypatch.setattr(cli, "find_songti", lambda: Path("broken.otf"))
+
+    def bad_font(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("cannot open resource")
+
+    monkeypatch.setattr(cli.ImageFont, "truetype", bad_font)
+    monkeypatch.setattr(cli, "_check_schedule", lambda: (True, "计划任务已注册"))
+    assert cli.main(["preflight"]) == 1
+    assert "[x] 没有可用的中文宋体" in capsys.readouterr().out
 
 
 def test_preflight_reports_each_failure(
