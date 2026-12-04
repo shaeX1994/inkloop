@@ -15,4 +15,4 @@
 - [git-machine-readable-output](review-learnings/git-machine-readable-output.md)：解析 git 输出用 `-z` 等机器格式，历史检查覆盖合并提交
 - [windows-portability](review-learnings/windows-portability.md)：Windows 上的目录、编码、时区差异
 - [diagnostics-must-not-echo-input](review-learnings/diagnostics-must-not-echo-input.md)：报错信息不回显用户输入
-- [review-pipeline-bootstrap](review-learnings/review-pipeline-bootstrap.md)：审查流水线自身的坑（自批准、自动合并、API 限制）
+- [review-pipeline-bootstrap](review-learnings/review-pipeline-bootstrap.md)：审查流水线自身的坑（PR #1、#11：审批条件、必需检查、自动化退役）
