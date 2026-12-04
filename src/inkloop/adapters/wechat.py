@@ -90,6 +90,14 @@ class WeChatClient:
             self._token = SecretStr(value)
         return self._token.get_secret_value()
 
+    def _write_token(self) -> str:
+        try:
+            return self.token()
+        except DefiniteWriteFailure:
+            raise
+        except Exception:  # noqa: BLE001 - token 获取的任何失败都发生在目标写入请求前
+            raise DefiniteWriteFailure("微信 stable_token 获取失败，写入请求未发送") from None
+
     def draft_count(self) -> int:
         resp = _check(
             request_json(
@@ -152,8 +160,9 @@ class WeChatClient:
 
     def upload_image(self, path: Path) -> str:
         """上传永久图片素材，返回 media_id（草稿封面 thumb_media_id 必须是永久素材）。"""
+        token = self._write_token()
         resp = post_multipart(
-            f"{API}/material/add_material?access_token={self.token()}&type=image",
+            f"{API}/material/add_material?access_token={token}&type=image",
             field="media",
             filename=path.name,
             content=path.read_bytes(),
@@ -165,8 +174,9 @@ class WeChatClient:
         return _written_media_id(resp, "material/add_material")
 
     def add_draft(self, article: dict[str, Any]) -> str:
+        token = self._write_token()
         resp = request_json(
-            f"{API}/draft/add?access_token={self.token()}",
+            f"{API}/draft/add?access_token={token}",
             {"articles": [article]},
             opener=self._opener,
             timeout=60,
