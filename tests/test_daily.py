@@ -194,10 +194,48 @@ def test_refine_stops_when_passing() -> None:
 
 
 def test_refine_stops_when_no_gain_and_keeps_best() -> None:
-    j = FakeJudge([3, 3])
-    d = write_and_refine(FakeWriter(), j, "芒市", "", max_rounds=2, min_gain=0.2)
-    assert j.calls == 2
-    assert d.score == 3.0
+    class VersionedWriter(FakeWriter):
+        def generate(self, prompt: str) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                return RAW.replace("芒市人为什么爱吃苦？", "首版标题")
+            return RAW.replace("芒市人为什么爱吃苦？", "次版标题")
+
+    writer = VersionedWriter()
+    judge = FakeJudge([4, 3])
+    draft = write_and_refine(writer, judge, "芒市", "", max_rounds=2, min_gain=0.2, pass_score=5.0)
+    assert writer.calls == 2
+    assert judge.calls == 2
+    assert draft.score == 4.0
+    assert draft.article.title == "首版标题"
+
+
+def test_refine_keeps_best_checked_draft_when_rewrite_generation_fails() -> None:
+    class FailingRewriteWriter(FakeWriter):
+        def generate(self, prompt: str) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                return RAW
+            raise LLMError("模型超时")
+
+    writer = FailingRewriteWriter()
+    judge = FakeJudge([3])
+    checkpoint: dict[str, Any] = {}
+    with pytest.raises(ArticleError):
+        write_and_refine(
+            writer,
+            judge,
+            "芒市",
+            "",
+            max_rounds=2,
+            on_progress=checkpoint.update,
+        )
+
+    assert writer.calls == 3
+    assert judge.calls == 1
+    assert checkpoint.get("score") == 3.0
+    best = checkpoint["best"]
+    assert best["title"] == "芒市人为什么爱吃苦？"
 
 
 def test_refine_reports_progress_and_marks_unreviewed() -> None:
@@ -275,6 +313,30 @@ def test_daily_end_to_end_and_idempotent(tmp_path: Path) -> None:
     assert again.status == "already_done"
     assert publish_approved(ws, "2026-12-02", pub).status == "done"
     assert len(pub.drafts) == 1
+
+
+def test_corrupt_cover_is_regenerated_before_upload(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    day_dir = ws / "out" / "2026-12-02"
+    cover_path = day_dir / "cover.jpg"
+    cover_path.parent.mkdir(parents=True, exist_ok=True)
+    cover_path.write_bytes(b"")
+
+    article = parse_article(RAW)
+    state = _state(ws)
+    state["cover_phrase"] = article.cover_phrase
+    (day_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    pub = FakePublisher()
+    result = publish_approved(ws, "2026-12-02", pub)
+
+    assert result.status == "done"
+    assert pub.uploads == 1
+    assert cover_mod.is_valid_jpeg(cover_path) is True
+    with Image.open(cover_path) as im:
+        assert im.format == "JPEG"
 
 
 def test_publish_failure_resumes_without_rewriting(tmp_path: Path) -> None:
