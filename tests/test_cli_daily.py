@@ -189,6 +189,72 @@ def test_daily_retry_two_same_day_out_dirs_alert_each(
     assert len(sent) == 2
 
 
+def test_daily_recovery_failures_alert_each_and_deduplicate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+
+    out_dir_1 = Path("out/2025-01-01")
+    out_dir_2 = Path("out/2025-01-02")
+
+    def fake_run(ws: Path, **kw: Any) -> DailyResult:
+        return DailyResult(
+            "done",
+            "ok",
+            recovery_failures=[
+                DailyResult("failed", "bad-1", out_dir_1),
+                DailyResult("failed", "bad-2", out_dir_2),
+            ],
+        )
+
+    monkeypatch.setattr(cli, "run_daily", fake_run)
+    assert cli.main(["daily"]) == 2
+    assert len(sent) == 2
+    keys = [item["key"] for item in sent]
+    assert keys[0] != keys[1]
+    assert "2025-01-01" in keys[0] or "2025-01-01" in keys[1]
+    assert "2025-01-02" in keys[0] or "2025-01-02" in keys[1]
+
+    # 第二次执行：稳定事件键去重，不再发送
+    assert cli.main(["daily"]) == 2
+    assert len(sent) == 2
+
+
+def test_daily_recovery_no_failures_does_not_alert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+
+    def fake_run(ws: Path, **kw: Any) -> DailyResult:
+        return DailyResult("done", "ok")
+
+    monkeypatch.setattr(cli, "run_daily", fake_run)
+    assert cli.main(["daily"]) == 0
+    assert sent == []
+
+
 def test_daily_requires_openai_section() -> None:
     p = Path(cli.secrets_path())
     p.write_text('[gemini]\napi_key = "g-key"\n', encoding="utf-8")

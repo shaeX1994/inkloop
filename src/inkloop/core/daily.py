@@ -15,7 +15,7 @@ import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -219,6 +219,7 @@ class DailyResult:
     status: str  # awaiting_review / already_done / no_topic / busy / failed
     message: str
     out_dir: Path | None = None
+    recovery_failures: list[DailyResult] = field(default_factory=list)
 
 
 def run_daily(
@@ -235,15 +236,53 @@ def run_daily(
     out_dir = workspace / "out"
     try:
         with workspace_lock(out_dir / ".daily.lock"):
-            return _run(
+            today = (now or datetime.now(ZoneInfo(timezone))).strftime("%Y-%m-%d")
+
+            # 先恢复更早日期未完成的任务，避免它们永久停在断点上。
+            # 恢复结果不决定今天的主状态，但失败要带回去供 CLI 告警。
+            recovery_failures: list[DailyResult] = []
+            for older in _states(out_dir):
+                if older.dir.name >= today:
+                    continue
+                if older.get("topic") and not older.finished:
+                    exception_type: str | None = None
+                    try:
+                        older_result = _run(
+                            workspace,
+                            writer=writer,
+                            judge=judge,
+                            today=older.dir.name,
+                            max_rounds=max_rounds,
+                            min_gain=min_gain,
+                            max_pending_review=max_pending_review,
+                        )
+                    except Exception as e:  # noqa: BLE001 - 逐篇隔离，失败不阻断今日任务
+                        exception_type = type(e).__name__
+                        older_result = DailyResult(
+                            "failed", f"恢复旧稿失败：{exception_type}", older.dir
+                        )
+                    if exception_type is not None:
+                        log.error(
+                            "恢复旧稿失败：%s（异常类型：%s）",
+                            older.dir.name,
+                            exception_type,
+                        )
+                    if older_result.status == "failed":
+                        recovery_failures.append(older_result)
+                        if exception_type is None:
+                            log.error("恢复旧稿失败：%s", older.dir.name)
+
+            today_result = _run(
                 workspace,
                 writer=writer,
                 judge=judge,
-                today=(now or datetime.now(ZoneInfo(timezone))).strftime("%Y-%m-%d"),
+                today=today,
                 max_rounds=max_rounds,
                 min_gain=min_gain,
                 max_pending_review=max_pending_review,
             )
+            today_result.recovery_failures = recovery_failures
+            return today_result
     except Busy as e:
         return DailyResult("busy", str(e))
 
@@ -263,7 +302,16 @@ def _run(
 
     # 每日写作独立于旧稿的人审和投递状态；同一天的检查点优先恢复。
     state = State(out_dir / today)
+    article_file = state.dir / "article.md"
     if state.get("review_approved") or state.get("article"):
+        article_data = (
+            state.get("approved_article") or state.get("article")
+            if state.get("review_approved")
+            else state.get("article")
+        )
+        if article_data and not article_file.exists():
+            _atomic_write(article_file, Article.from_dict(article_data).to_text())
+
         approved = bool(state.get("review_approved"))
         status = "already_done" if approved else "awaiting_review"
         message = f"{today} 的稿件已审定" if approved else f"{today} 的稿件已生成，等待人工审稿"
@@ -293,7 +341,6 @@ def _run(
         )
         if not draft.reviewed:
             if state.get("phase") == "complete" and state.get("candidate"):
-                article_file = state.dir / "article.md"
                 if not article_file.exists():
                     _atomic_write(article_file, draft.article.to_text())
                 return DailyResult(
@@ -392,12 +439,18 @@ def retry_approved(
     workspace: Path, publisher: Publisher | None, *, author: str = ""
 ) -> list[DailyResult]:
     """重试所有已批准但尚未完成的草稿；单篇失败不阻断其他稿件。"""
-    pending = [
-        state.dir.name
-        for state in _states(workspace / "out")
-        if state.get("review_approved") and not state.finished
-    ]
-    return [publish_approved(workspace, day, publisher, author=author) for day in pending]
+    results: list[DailyResult] = []
+    for state in _states(workspace / "out"):
+        if not (state.get("review_approved") and not state.finished):
+            continue
+        day = state.dir.name
+        try:
+            results.append(publish_approved(workspace, day, publisher, author=author))
+        except Exception as e:  # noqa: BLE001 - 逐篇隔离，返回安全失败结果供 CLI 告警
+            log.warning("重试 %s 草稿失败", day)
+            log.debug("失败类型：%s", type(e).__name__)
+            results.append(DailyResult("failed", f"重试 {day} 草稿失败", state.dir))
+    return results
 
 
 def resolve_upload(

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import time
 from datetime import datetime
@@ -436,6 +437,111 @@ def test_previous_day_awaiting_review_does_not_block_today(tmp_path: Path) -> No
     assert _run(ws, now=TOMORROW, max_pending_review=2).status == "awaiting_review"
 
 
+def test_future_dir_is_not_recovered(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    future = ws / "out" / "2026-12-03"
+    future.mkdir(parents=True)
+    future_state = {"topic": "未来题", "candidate": {"title": "未完成", "body": ""}}
+    (future / "state.json").write_text(json.dumps(future_state), encoding="utf-8")
+    before = (future / "state.json").read_text(encoding="utf-8")
+
+    result = _run(ws)
+
+    assert result.status == "awaiting_review"
+    assert (future / "state.json").read_text(encoding="utf-8") == before
+    assert not (future / "article.md").exists()
+    assert not (future / "article.html").exists()
+
+
+def test_older_daily_failed_result_does_not_block_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inkloop.core import daily as daily_mod
+
+    ws = _ws(tmp_path)
+    older = ws / "out" / "2026-12-01"
+    older.mkdir(parents=True)
+    (older / "state.json").write_text(json.dumps({"topic": "旧题"}), encoding="utf-8")
+
+    real_run = daily_mod._run
+
+    def fake_run(
+        workspace: Path,
+        *,
+        writer: Any,
+        judge: Any,
+        today: str,
+        max_rounds: int,
+        min_gain: float,
+        max_pending_review: int,
+    ) -> Any:
+        if today == "2026-12-01":
+            return daily_mod.DailyResult("failed", "旧稿失败", workspace / "out" / "2026-12-01")
+        return real_run(
+            workspace,
+            writer=writer,
+            judge=judge,
+            today=today,
+            max_rounds=max_rounds,
+            min_gain=min_gain,
+            max_pending_review=max_pending_review,
+        )
+
+    monkeypatch.setattr(daily_mod, "_run", fake_run)
+    result = _run(ws)
+
+    assert result.status == "awaiting_review"
+    assert len(result.recovery_failures) == 1
+    assert result.recovery_failures[0].out_dir == ws / "out" / "2026-12-01"
+
+
+def test_older_daily_exception_does_not_leak_sensitive_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from inkloop.core import daily as daily_mod
+
+    ws = _ws(tmp_path)
+    older = ws / "out" / "2026-12-01"
+    older.mkdir(parents=True)
+    (older / "state.json").write_text(json.dumps({"topic": "旧题"}), encoding="utf-8")
+
+    real_run = daily_mod._run
+
+    def fake_run(
+        workspace: Path,
+        *,
+        writer: Any,
+        judge: Any,
+        today: str,
+        max_rounds: int,
+        min_gain: float,
+        max_pending_review: int,
+    ) -> Any:
+        if today == "2026-12-01":
+            raise RuntimeError("敏感异常内容 SECRET")
+        return real_run(
+            workspace,
+            writer=writer,
+            judge=judge,
+            today=today,
+            max_rounds=max_rounds,
+            min_gain=min_gain,
+            max_pending_review=max_pending_review,
+        )
+
+    monkeypatch.setattr(daily_mod, "_run", fake_run)
+    with caplog.at_level(logging.ERROR, logger="inkloop.core.daily"):
+        result = _run(ws)
+
+    assert result.status == "awaiting_review"
+    assert len(result.recovery_failures) == 1
+    assert result.recovery_failures[0].out_dir == ws / "out" / "2026-12-01"
+    assert "敏感异常内容 SECRET" not in result.recovery_failures[0].message
+    assert "敏感异常内容 SECRET" not in caplog.text
+
+
 def test_review_backlog_pauses_new_topic(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     assert _run(ws).status == "awaiting_review"
@@ -523,6 +629,87 @@ def test_retry_approved_does_not_block_on_one_failed_draft(tmp_path: Path) -> No
 
 def test_daily_no_topic(tmp_path: Path) -> None:
     assert _run(tmp_path).status == "no_topic"
+
+
+def test_previous_day_interrupted_candidate_recovers_and_today_still_runs(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    day1 = "2026-12-01"
+    day1_now = datetime(2026, 12, 1, 3, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    r1 = run_daily(ws, writer=FakeWriter(), judge=FakeJudge([5], fail_first=1), now=day1_now)
+    assert r1.status == "failed"
+    state1 = _state(ws, day1)
+    assert state1.get("topic") == "芒市｜从一样傣味小吃切入"
+    assert state1.get("candidate") is not None
+
+    r2 = run_daily(ws, writer=FakeWriter(), judge=FakeJudge([5]), now=TOMORROW)
+    assert r2.status == "awaiting_review"
+    assert _state(ws, day1).get("article") is not None
+    assert (ws / "out" / day1 / "article.md").is_file()
+    assert _state(ws, "2026-12-03").get("topic") == "腾冲"
+
+
+def test_article_json_writes_missing_md_and_preserves_manual_edit(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    day = "2026-12-02"
+    day_dir = ws / "out" / day
+    day_dir.mkdir(parents=True)
+    article = parse_article(RAW)
+    (day_dir / "state.json").write_text(
+        json.dumps({"topic": "芒市", "article": article.to_dict()}), encoding="utf-8"
+    )
+
+    r1 = run_daily(ws, writer=FakeWriter(), judge=FakeJudge([5]), now=NOW)
+    assert r1.status == "awaiting_review"
+    md = day_dir / "article.md"
+    assert md.is_file()
+    assert "芒市人为什么爱吃苦？" in md.read_text(encoding="utf-8")
+
+    modified = "人工修改后的稿件\n"
+    md.write_text(modified, encoding="utf-8")
+    r2 = run_daily(ws, writer=FakeWriter(), judge=FakeJudge([5]), now=NOW)
+    assert r2.status == "awaiting_review"
+    assert md.read_text(encoding="utf-8") == modified
+
+
+def test_retry_approved_isolates_exception_and_keeps_out_dir_safe_message(
+    tmp_path: Path,
+) -> None:
+    ws = _ws(tmp_path)
+    day1 = "2026-12-01"
+    day2 = "2026-12-02"
+    article = parse_article(RAW)
+
+    for day in (day1, day2):
+        d = ws / "out" / day
+        d.mkdir(parents=True)
+        approved = article.to_dict()
+        if day == day1:
+            approved = {**article.to_dict(), "title": ""}
+        data = {
+            "topic": "芒市",
+            "article": article.to_dict(),
+            "approved_article": approved,
+            "review_approved": True,
+            "topic_marked": True,
+        }
+        (d / "state.json").write_text(json.dumps(data), encoding="utf-8")
+
+    results = retry_approved(ws, FakePublisher())
+    assert len(results) == 2
+
+    failed, ok = results[0], results[1]
+    assert failed.status == "failed"
+    assert failed.out_dir == ws / "out" / day1
+    assert "ArticleError" not in failed.message
+    assert "标题" not in failed.message
+    assert "None" not in failed.message
+
+    assert ok.status == "done"
+    assert ok.out_dir == ws / "out" / day2
+    assert _state(ws, day2).get("draft_media_id") == "draft-1"
 
 
 def test_wechat_error_hint() -> None:

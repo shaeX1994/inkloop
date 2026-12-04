@@ -280,6 +280,17 @@ def cmd_daily(_: argparse.Namespace) -> int:
         log.exception("每日任务异常退出")
         _alert_unattended_failure(settings, secrets, "daily", "exception")
         return 1
+    recovery_failed = False
+    for failure in result.recovery_failures:
+        recovery_failed = True
+        _alert_unattended_failure(
+            settings,
+            secrets,
+            "daily",
+            "recovery",
+            task_date=failure.out_dir.name if failure.out_dir else None,
+            article_id=_safe_article_id(failure.out_dir),
+        )
     ok = {"done", "already_done", "awaiting_review", "review_backlog", "no_topic", "busy"}
     if result.status == "review_backlog":
         _alert_review_backlog(settings, secrets)
@@ -287,7 +298,7 @@ def cmd_daily(_: argparse.Namespace) -> int:
         _alert_unattended_failure(settings, secrets, "daily", result.status)
     level = logging.INFO if result.status in ok else logging.ERROR
     log.log(level, "[%s] %s", result.status, result.message)
-    return 0 if level == logging.INFO and not retry_failed else 2
+    return 0 if level == logging.INFO and not retry_failed and not recovery_failed else 2
 
 
 def _store_approved(day: str) -> int:
