@@ -249,7 +249,7 @@ def write_and_refine(
         try:
             fb = validate_feedback(judge.judge(JUDGE_SYSTEM, article.to_text()))
         except Exception as e:  # noqa: BLE001 - 评审失败要记录并让调用方决定是否重试，不能静默当作通过
-            log.warning("评审失败：%s", e)
+            log.warning("评审失败：%s", type(e).__name__)
             return Draft(
                 best[1] if best else article, best[0] if best else 0.0, rnd, history, reviewed=False
             )
@@ -284,19 +284,17 @@ def write_and_refine(
 
 
 def _generate(writer: Writer, prompt: str) -> Article:
-    last: Exception | None = None
     for _ in range(2):
         try:
             art = parse_article(writer.generate(prompt))
         except (ArticleError, LLMError) as e:
-            last = e
-            log.warning("生成或解析失败，重试：%s", e)
+            log.warning("生成或解析失败，重试：%s", type(e).__name__)
             continue
         if count_chars(art.body) < BODY_MIN // 2:
-            last = ArticleError(f"正文过短（{count_chars(art.body)} 字）")
+            log.warning("正文过短，重试")
             continue
         return art
-    raise ArticleError(f"两次生成都失败：{last}")
+    raise ArticleError("两次生成都失败")
 
 
 # ---------- 渲染 ----------

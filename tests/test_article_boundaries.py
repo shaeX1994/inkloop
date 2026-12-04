@@ -1,6 +1,9 @@
 from typing import Any
 
-from inkloop.core.article import DIMENSIONS, parse_article, write_and_refine
+import pytest
+
+from inkloop.core.article import DIMENSIONS, ArticleError, parse_article, write_and_refine
+from inkloop.ports import LLMError
 
 
 def _raw(body: str, reference: str = "- 2024年德宏州统计公报") -> str:
@@ -44,3 +47,39 @@ def test_high_scoring_short_article_cannot_replace_eligible_article() -> None:
 def test_all_out_of_bounds_articles_are_not_deliverable() -> None:
     draft = write_and_refine(_Writer([_raw("短" * 600)]), _Judge([5]), "选题", "", max_rounds=0)
     assert not draft.reviewed
+
+
+def test_exception_text_does_not_leak_in_judge_path(caplog: Any) -> None:
+    class _TokenJudge:
+        def judge(self, _system: str, _user: str) -> dict[str, Any]:
+            raise LLMError("SENSITIVE_TOKEN_123")
+
+    draft = write_and_refine(
+        _Writer([_raw("正文" * 500)]),
+        _TokenJudge(),
+        "选题",
+        "",
+        max_rounds=0,
+    )
+    assert not draft.reviewed
+    assert "SENSITIVE_TOKEN_123" not in caplog.text
+    assert "SENSITIVE_TOKEN_123" not in draft.article.to_text()
+
+
+def test_sensitive_exception_not_leaked_on_generation_failure(
+    caplog: Any,
+) -> None:
+    class _TokenWriter:
+        def generate(self, _prompt: str) -> str:
+            raise LLMError("SENSITIVE_TOKEN_123")
+
+    with pytest.raises(ArticleError) as exc_info:
+        write_and_refine(
+            _TokenWriter(),
+            _Judge([5]),
+            "选题",
+            "",
+            max_rounds=0,
+        )
+    assert "SENSITIVE_TOKEN_123" not in str(exc_info.value)
+    assert "SENSITIVE_TOKEN_123" not in caplog.text
