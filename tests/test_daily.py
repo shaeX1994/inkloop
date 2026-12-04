@@ -413,6 +413,34 @@ def test_unknown_image_upload_needs_manual_reconciliation(tmp_path: Path) -> Non
     assert pub.uploads == 0
 
 
+@pytest.mark.parametrize("stage", ["upload", "draft"])
+def test_publisher_exception_does_not_persist_or_report_sensitive_text(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, stage: str
+) -> None:
+    class SensitivePublisher(FakePublisher):
+        def upload_image(self, path: Path) -> str:
+            if stage == "upload":
+                raise RuntimeError("SENSITIVE_TOKEN_123")
+            return super().upload_image(path)
+
+        def add_draft(self, article: dict[str, Any]) -> str:
+            raise RuntimeError("SENSITIVE_TOKEN_123")
+
+    ws = _ws(tmp_path)
+    _run(ws)
+    _approve(ws)
+    with caplog.at_level(logging.DEBUG):
+        result = publish_approved(ws, "2026-12-02", SensitivePublisher())
+
+    assert result.status == "needs_reconciliation"
+    assert "SENSITIVE_TOKEN_123" not in result.message
+    assert "SENSITIVE_TOKEN_123" not in caplog.text
+    assert "SENSITIVE_TOKEN_123" not in (ws / "out/2026-12-02/state.json").read_text(
+        encoding="utf-8"
+    )
+    assert _state(ws)["upload_pending" if stage == "upload" else "draft_pending"] is True
+
+
 def test_judge_failure_keeps_draft_and_retries_only_review(tmp_path: Path) -> None:
     ws, w, pub = _ws(tmp_path), FakeWriter(), FakePublisher()
     r = _run(ws, writer=w, judge=FakeJudge([5], fail_first=1))
@@ -602,6 +630,47 @@ def test_older_daily_exception_does_not_leak_sensitive_message(
     assert result.recovery_failures[0].out_dir == ws / "out" / "2026-12-01"
     assert "敏感异常内容 SECRET" not in result.recovery_failures[0].message
     assert "敏感异常内容 SECRET" not in caplog.text
+
+
+@pytest.mark.parametrize("contents", ["{broken", "[]", '"text"', "null"])
+def test_corrupt_old_checkpoint_is_isolated_and_preserved(tmp_path: Path, contents: str) -> None:
+    ws = _ws(tmp_path)
+    corrupt = ws / "out" / "2026-12-01" / "state.json"
+    corrupt.parent.mkdir(parents=True)
+    corrupt.write_text(contents, encoding="utf-8")
+
+    today = _run(ws)
+    assert today.status == "awaiting_review"
+    assert [(r.status, r.out_dir) for r in today.recovery_failures] == [("failed", corrupt.parent)]
+    assert corrupt.read_text(encoding="utf-8") == contents
+
+    _approve(ws)
+    retries = retry_approved(ws, FakePublisher())
+    assert [(r.status, r.out_dir) for r in retries] == [
+        ("failed", corrupt.parent),
+        ("done", ws / "out" / "2026-12-02"),
+    ]
+    assert corrupt.read_text(encoding="utf-8") == contents
+    assert _run(ws, now=TOMORROW).status == "awaiting_review"
+    assert _state(ws, "2026-12-03")["topic"] == "腾冲"
+
+
+def test_orphan_claim_is_recovered_without_reclaiming_todays_topic(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    (ws / "topics.md").write_text(
+        "- [ ] 旧题 <!-- inkloop:2026-12-01 -->\n- [ ] 今日题\n", encoding="utf-8"
+    )
+    writer = FakeWriter()
+
+    result = _run(ws, writer=writer)
+
+    assert result.status == "awaiting_review"
+    assert _state(ws, "2026-12-01")["topic"] == "旧题"
+    assert _state(ws, "2026-12-01")["article"]
+    assert _state(ws)["topic"] == "今日题"
+    assert writer.calls == 2
+    assert (ws / "topics.md").read_text(encoding="utf-8").count("inkloop:2026-12-01") == 1
+    assert _run(ws).status == "awaiting_review"
 
 
 def test_review_backlog_pauses_new_topic(tmp_path: Path) -> None:

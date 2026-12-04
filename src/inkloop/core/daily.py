@@ -168,9 +168,10 @@ class State:
     def __init__(self, day_dir: Path) -> None:
         self.dir = day_dir
         self.path = day_dir / "state.json"
-        self.data: dict[str, Any] = (
-            json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
-        )
+        data = json.loads(self.path.read_text(encoding="utf-8")) if self.path.is_file() else {}
+        if not isinstance(data, dict):
+            raise ValueError("检查点必须是 JSON 对象")  # noqa: TRY004 - 无效检查点按值错误统一隔离
+        self.data: dict[str, Any] = data
 
     def get(self, key: str) -> Any:
         return self.data.get(key)
@@ -191,11 +192,37 @@ class State:
 _DATE_DIR = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
-def _states(out_dir: Path) -> list[State]:
+def _states(out_dir: Path, failures: list[DailyResult] | None = None) -> list[State]:
     if not out_dir.is_dir():
         return []
     dated = (p for p in out_dir.iterdir() if p.is_dir() and _DATE_DIR.fullmatch(p.name))
-    return [State(p) for p in sorted(dated)]
+    states = []
+    for path in sorted(dated):
+        try:
+            states.append(State(path))
+        except (OSError, ValueError, UnicodeError) as e:
+            log.error(  # noqa: TRY400 - 异常详情可能包含检查点内容
+                "检查点无法读取：%s（异常类型：%s）", path.name, type(e).__name__
+            )
+            if failures is not None:
+                failures.append(
+                    DailyResult("failed", "检查点无法读取，请人工核对 state.json", path)
+                )
+    return states
+
+
+def _restore_orphan_claims(workspace: Path, today: str) -> None:
+    """恢复已标记领取、却在写检查点前退出的旧任务。"""
+    topics_file = workspace / "topics.md"
+    if not topics_file.is_file():
+        return
+    for line in topics_file.read_text(encoding="utf-8").splitlines():
+        match = TOPIC_LINE.match(line.strip())
+        claim = CLAIM.search(match.group(1)) if match else None
+        if match and claim and claim.group(1) < today:
+            path = workspace / "out" / claim.group(1) / "state.json"
+            if not path.exists():
+                State(path.parent).set("topic", CLAIM.sub("", match.group(1)).strip())
 
 
 def find_unfinished(out_dir: Path) -> State | None:
@@ -241,7 +268,8 @@ def run_daily(
             # 先恢复更早日期未完成的任务，避免它们永久停在断点上。
             # 恢复结果不决定今天的主状态，但失败要带回去供 CLI 告警。
             recovery_failures: list[DailyResult] = []
-            for older in _states(out_dir):
+            _restore_orphan_claims(workspace, today)
+            for older in _states(out_dir, recovery_failures):
                 if older.dir.name >= today:
                     continue
                 if older.get("topic") and not older.finished:
@@ -440,7 +468,7 @@ def retry_approved(
 ) -> list[DailyResult]:
     """重试所有已批准但尚未完成的草稿；单篇失败不阻断其他稿件。"""
     results: list[DailyResult] = []
-    for state in _states(workspace / "out"):
+    for state in _states(workspace / "out", results):
         if not (state.get("review_approved") and not state.finished):
             continue
         day = state.dir.name
@@ -509,15 +537,20 @@ def _cover_and_publish(
         return DailyResult("failed", "未配置公众号密钥，文章和封面已存在本地", state.dir)
     try:
         _publish(state, publisher, article, content=content, cover=cover, author=author)
-    except Exception as e:  # noqa: BLE001 - 任何失败都落地本地产物与错误，等下次重跑或人工粘贴
-        state.set("last_error", str(e))
+    except Exception as e:  # noqa: BLE001 - 任何失败都落地本地产物与安全诊断
+        error = (
+            f"公众号接口错误码 {e.error_code}"
+            if isinstance(e, DefiniteWriteFailure)
+            else f"{type(e).__name__}（详情请查看服务端记录）"
+        )
+        state.set("last_error", error)
         if isinstance(e, DefiniteWriteFailure) and e.error_code == IP_NOT_LISTED:
             status = "ip_unlisted"
         elif state.get("upload_pending") or state.get("draft_pending"):
             status = "needs_reconciliation"
         else:
             status = "failed"
-        return DailyResult(status, f"存草稿失败：{e}。文章与封面在 {state.dir}", state.dir)
+        return DailyResult(status, f"存草稿失败：{error}。文章与封面在 {state.dir}", state.dir)
     return None
 
 
