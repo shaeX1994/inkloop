@@ -96,6 +96,47 @@ def test_http_error_redacts_full_body_before_truncating() -> None:
         clear_registered_secrets()
 
 
+def test_parse_non_json_redacts_before_truncation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret = "needle-abcde-123456789"
+    register_secret(secret)
+    try:
+        body_bytes = b"x" * 295 + secret.encode() + b"y" * 50
+        assert len(body_bytes) > http.BODY_SNIPPET
+
+        class Response:
+            def __enter__(self) -> Response:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return body_bytes
+
+        class Opener:
+            def open(self, _req: object, *, timeout: float) -> Response:
+                return Response()
+
+        with caplog.at_level(logging.WARNING), pytest.raises(HttpError) as error:
+            http.request_json(
+                "https://relay.example.com/v1",
+                method="GET",
+                opener=Opener(),  # type: ignore[arg-type]
+                retries=0,
+            )
+    finally:
+        clear_registered_secrets()
+
+    output = caplog.text + str(error.value) + error.value.body
+    for i in range(len(secret)):
+        for j in range(i + 1, len(secret) + 1):
+            if j - i >= 4:
+                assert secret[i:j] not in output
+    assert len(error.value.body) <= http.BODY_SNIPPET
+
+
 def test_gemini_tool_failure_does_not_log_remote_body(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

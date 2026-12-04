@@ -97,9 +97,8 @@ def _parse(data: bytes, host: str | None) -> dict[str, Any]:
     try:
         obj = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        raise HttpError(
-            f"{host} 返回的不是 JSON", body=data[:BODY_SNIPPET].decode("utf-8", "replace")
-        ) from None
+        body = data.decode("utf-8", errors="replace")
+        raise HttpError(f"{host} 返回的不是 JSON", body=body) from None
     if not isinstance(obj, dict):
         raise HttpError(f"{host} 返回的 JSON 不是对象")
     return obj
