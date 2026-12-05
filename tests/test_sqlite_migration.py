@@ -26,10 +26,14 @@ def test_legacy_backup_preserves_files_and_reuses_snapshot(tmp_path: Path) -> No
         assert archive.read("topics.md") == topics.read_bytes()
         assert archive.read("out/2026-12-02/state.json") == state.read_bytes()
 
-    state.write_text("changed", encoding="utf-8")
     assert create_legacy_backup(workspace) == backup
+    state.write_text("changed", encoding="utf-8")
+    newer_backup = create_legacy_backup(workspace)
+    assert newer_backup != backup
     with zipfile.ZipFile(backup) as archive:
         assert archive.read("out/2026-12-02/state.json") == b'{"draft_pending": true}\n'
+    with zipfile.ZipFile(newer_backup) as archive:
+        assert archive.read("out/2026-12-02/state.json") == b"changed"
 
 
 def test_backup_replaces_interrupted_temporary_file(tmp_path: Path) -> None:
@@ -47,13 +51,65 @@ def test_backup_replaces_interrupted_temporary_file(tmp_path: Path) -> None:
 
 def test_backup_rejects_corrupt_existing_archive(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
-    backup = workspace / "migration" / "legacy-v1.zip"
-    backup.parent.mkdir(parents=True)
+    backup = create_legacy_backup(workspace)
     backup.write_bytes(b"incomplete")
 
     with pytest.raises(ValueError, match="损坏"):
         create_legacy_backup(workspace)
     assert backup.read_bytes() == b"incomplete"
+
+
+def test_backup_rejects_unrelated_valid_archive(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "topics.md").parent.mkdir()
+    (workspace / "topics.md").write_text("选题", encoding="utf-8")
+    backup = create_legacy_backup(workspace)
+    with zipfile.ZipFile(backup, "w") as archive:
+        archive.writestr("unrelated.txt", "other")
+
+    with pytest.raises(ValueError, match="不一致"):
+        create_legacy_backup(workspace)
+
+
+def test_backup_rejects_orphan_claim(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [ ] 选题 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="尚未写入检查点"):
+        create_legacy_backup(workspace)
+
+
+def test_backup_rejects_linked_date_directory(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    external = tmp_path / "external"
+    external.mkdir()
+    day = workspace / "out" / "2026-12-02"
+    day.parent.mkdir(parents=True)
+    try:
+        day.symlink_to(external, target_is_directory=True)
+    except OSError:
+        pytest.skip("当前平台不允许创建目录符号链接")
+
+    with pytest.raises(ValueError, match="日期目录"):
+        create_legacy_backup(workspace)
+
+
+def test_backup_rejects_linked_destination(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    try:
+        (workspace / "migration").symlink_to(external, target_is_directory=True)
+    except OSError:
+        pytest.skip("当前平台不允许创建目录符号链接")
+
+    with pytest.raises(ValueError, match="备份目录"):
+        create_legacy_backup(workspace)
+    assert list(external.iterdir()) == []
 
 
 def test_backup_rejects_checkpoint_directory(tmp_path: Path) -> None:
@@ -72,7 +128,7 @@ def test_migration_backup_cli(
     monkeypatch.setenv("INKLOOP_WORKSPACE", str(workspace))
 
     assert cli.main(["migrate-backup"]) == 0
-    assert (workspace / "migration" / "legacy-v1.zip").is_file()
+    assert len(list((workspace / "migration").glob("legacy-v1-*.zip"))) == 1
     assert "旧数据已备份" in capsys.readouterr().out
 
 
