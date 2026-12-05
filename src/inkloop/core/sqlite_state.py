@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -23,7 +23,7 @@ _NEXT: dict[str, frozenset[str]] = {
     "writing": frozenset({"awaiting_review", "discarded"}),
     "awaiting_review": frozenset({"discarded"}),
     "revising": frozenset({"awaiting_review", "discarded"}),
-    "approved": frozenset({"drafted", "discarded"}),
+    "approved": frozenset({"discarded"}),
     "drafted": frozenset(),
     "discarded": frozenset(),
 }
@@ -60,6 +60,23 @@ CREATE TABLE IF NOT EXISTS reviews (
     decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
     account_id TEXT NOT NULL,
     feedback TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    id TEXT NOT NULL PRIMARY KEY,
+    review_id TEXT NOT NULL UNIQUE REFERENCES reviews(id),
+    account_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN
+        ('ready', 'upload_pending', 'uploaded', 'draft_pending', 'drafted')),
+    upload_attempt_id TEXT,
+    draft_attempt_id TEXT,
+    thumb_media_id TEXT,
+    draft_media_id TEXT,
+    revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS delivery_attempts (
+    id TEXT NOT NULL PRIMARY KEY,
+    delivery_id TEXT NOT NULL REFERENCES deliveries(id),
+    kind TEXT NOT NULL CHECK (kind IN ('upload', 'draft'))
 );
 """
 
@@ -98,6 +115,28 @@ class Review:
     decision: Decision
     account_id: str
     feedback: str
+
+
+DeliveryStatus = Literal["ready", "upload_pending", "uploaded", "draft_pending", "drafted"]
+
+
+@dataclass(frozen=True)
+class Delivery:
+    id: str
+    review_id: str
+    account_id: str
+    status: DeliveryStatus
+    upload_attempt_id: str | None
+    draft_attempt_id: str | None
+    thumb_media_id: str | None
+    draft_media_id: str | None
+    revision: int
+
+
+@dataclass(frozen=True)
+class AttemptStart:
+    delivery: Delivery
+    should_send: bool
 
 
 class SqliteState:
@@ -274,6 +313,223 @@ class SqliteState:
             row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         return _review(row) if row else None
 
+    def prepare_delivery(self, delivery_id: str, review_id: str, account_id: str) -> Delivery:
+        """只为目标账号一致的人工批准记录创建投递。"""
+        if not delivery_id.strip() or not account_id.strip():
+            raise ValueError("投递 ID 和目标账号不能为空")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM deliveries WHERE id = ?", (delivery_id,)
+            ).fetchone()
+            if existing is not None:
+                delivery = _delivery(existing)
+                if (delivery.review_id, delivery.account_id) != (review_id, account_id):
+                    raise ValueError("投递 ID 已用于其他审稿记录")
+                return delivery
+            existing = conn.execute(
+                "SELECT * FROM deliveries WHERE review_id = ?", (review_id,)
+            ).fetchone()
+            if existing is not None:
+                delivery = _delivery(existing)
+                if delivery.account_id != account_id:
+                    raise ValueError("投递账号与人工批准目标不一致")
+                return delivery
+            review = conn.execute(
+                "SELECT r.decision, r.account_id, v.task_id FROM reviews r "
+                "JOIN article_versions v ON v.id = r.version_id WHERE r.id = ?",
+                (review_id,),
+            ).fetchone()
+            if review is None or review["decision"] != "approved":
+                raise ValueError("投递必须绑定人工批准记录")
+            if review["account_id"] != account_id:
+                raise ValueError("投递账号与人工批准目标不一致")
+            task = conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (review["task_id"],)
+            ).fetchone()
+            if task is None or task["status"] != "approved":
+                raise ValueError("任务当前未处于已批准状态")
+            conn.execute(
+                "INSERT INTO deliveries(id, review_id, account_id, status) "
+                "VALUES (?, ?, ?, 'ready')",
+                (delivery_id, review_id, account_id),
+            )
+            return Delivery(delivery_id, review_id, account_id, "ready", None, None, None, None, 0)
+
+    def get_delivery(self, delivery_id: str) -> Delivery | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM deliveries WHERE id = ?", (delivery_id,)).fetchone()
+        return _delivery(row) if row else None
+
+    def begin_upload(
+        self, delivery_id: str, expected_revision: int, attempt_id: str
+    ) -> AttemptStart | None:
+        """先持久化尝试 ID；同 ID 重试只返回待对账状态，不再次发送。"""
+        if not attempt_id.strip():
+            raise ValueError("上传尝试 ID 不能为空")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM deliveries WHERE id = ?", (delivery_id,)).fetchone()
+            if row is None:
+                return None
+            delivery = _delivery(row)
+            if delivery.status == "upload_pending" and delivery.upload_attempt_id == attempt_id:
+                return AttemptStart(delivery, False)
+            if delivery.status != "ready" or delivery.revision != expected_revision:
+                return None
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO delivery_attempts(id, delivery_id, kind) "
+                "VALUES (?, ?, 'upload')",
+                (attempt_id, delivery_id),
+            )
+            if inserted.rowcount != 1:
+                raise ValueError("尝试 ID 已用于其他写入")
+            conn.execute(
+                "UPDATE deliveries SET status = 'upload_pending', upload_attempt_id = ?, "
+                "revision = revision + 1 WHERE id = ? AND status = 'ready' AND revision = ?",
+                (attempt_id, delivery_id, expected_revision),
+            )
+            return AttemptStart(
+                replace(
+                    delivery,
+                    status="upload_pending",
+                    upload_attempt_id=attempt_id,
+                    revision=delivery.revision + 1,
+                ),
+                True,
+            )
+
+    def resolve_upload(
+        self,
+        delivery_id: str,
+        attempt_id: str,
+        media_id: str | None,
+        *,
+        confirmed_absent: bool = False,
+    ) -> Delivery:
+        """只允许当前待对账尝试确认存在或明确不存在。"""
+        _checked_resolution(media_id, confirmed_absent)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM deliveries WHERE id = ?", (delivery_id,)).fetchone()
+            if (
+                row is None
+                or row["status"] != "upload_pending"
+                or row["upload_attempt_id"] != attempt_id
+            ):
+                raise ValueError("上传尝试 ID 与当前待对账记录不一致")
+            delivery = _delivery(row)
+            next_status: DeliveryStatus = "uploaded" if media_id else "ready"
+            conn.execute(
+                "UPDATE deliveries SET status = ?, thumb_media_id = ?, upload_attempt_id = NULL, "
+                "revision = revision + 1 WHERE id = ?",
+                (next_status, media_id, delivery_id),
+            )
+            return replace(
+                delivery,
+                status=next_status,
+                thumb_media_id=media_id,
+                upload_attempt_id=None,
+                revision=delivery.revision + 1,
+            )
+
+    def begin_draft(
+        self, delivery_id: str, expected_revision: int, attempt_id: str
+    ) -> AttemptStart | None:
+        """已确认封面素材后，持久化草稿提交尝试 ID。"""
+        if not attempt_id.strip():
+            raise ValueError("草稿尝试 ID 不能为空")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM deliveries WHERE id = ?", (delivery_id,)).fetchone()
+            if row is None:
+                return None
+            delivery = _delivery(row)
+            if delivery.status == "draft_pending" and delivery.draft_attempt_id == attempt_id:
+                return AttemptStart(delivery, False)
+            if (
+                delivery.status != "uploaded"
+                or delivery.revision != expected_revision
+                or not delivery.thumb_media_id
+            ):
+                return None
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO delivery_attempts(id, delivery_id, kind) "
+                "VALUES (?, ?, 'draft')",
+                (attempt_id, delivery_id),
+            )
+            if inserted.rowcount != 1:
+                raise ValueError("尝试 ID 已用于其他写入")
+            conn.execute(
+                "UPDATE deliveries SET status = 'draft_pending', draft_attempt_id = ?, "
+                "revision = revision + 1 WHERE id = ? AND status = 'uploaded' AND revision = ?",
+                (attempt_id, delivery_id, expected_revision),
+            )
+            return AttemptStart(
+                replace(
+                    delivery,
+                    status="draft_pending",
+                    draft_attempt_id=attempt_id,
+                    revision=delivery.revision + 1,
+                ),
+                True,
+            )
+
+    def resolve_draft(
+        self,
+        delivery_id: str,
+        attempt_id: str,
+        media_id: str | None,
+        *,
+        confirmed_absent: bool = False,
+    ) -> Delivery:
+        """草稿确认存在时，在同一事务核销任务与选题。"""
+        _checked_resolution(media_id, confirmed_absent)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM deliveries WHERE id = ?", (delivery_id,)).fetchone()
+            if (
+                row is None
+                or row["status"] != "draft_pending"
+                or row["draft_attempt_id"] != attempt_id
+            ):
+                raise ValueError("草稿尝试 ID 与当前待对账记录不一致")
+            delivery = _delivery(row)
+            if media_id is not None:
+                task_row = conn.execute(
+                    "SELECT t.* FROM tasks t JOIN article_versions v ON v.task_id = t.id "
+                    "JOIN reviews r ON r.version_id = v.id WHERE r.id = ?",
+                    (row["review_id"],),
+                ).fetchone()
+                if task_row is None or task_row["status"] != "approved":
+                    raise ValueError("任务当前未处于已批准状态")
+                task = _task(task_row)
+                topic_update = conn.execute(
+                    "UPDATE topics SET status = 'drafted', revision = revision + 1 "
+                    "WHERE id = ? AND status = 'approved' AND revision = ?",
+                    (task.topic_id, task.revision + 1),
+                )
+                task_update = conn.execute(
+                    "UPDATE tasks SET status = 'drafted', revision = revision + 1 "
+                    "WHERE id = ? AND status = 'approved' AND revision = ?",
+                    (task.id, task.revision),
+                )
+                if topic_update.rowcount != 1 or task_update.rowcount != 1:
+                    raise RuntimeError("草稿核销状态更新冲突")
+            next_status: DeliveryStatus = "drafted" if media_id else "uploaded"
+            conn.execute(
+                "UPDATE deliveries SET status = ?, draft_media_id = ?, draft_attempt_id = NULL, "
+                "revision = revision + 1 WHERE id = ?",
+                (next_status, media_id, delivery_id),
+            )
+            return replace(
+                delivery,
+                status=next_status,
+                draft_media_id=media_id,
+                draft_attempt_id=None,
+                revision=delivery.revision + 1,
+            )
+
     def discard_pending(self, topic_id: str, expected_revision: int) -> Topic | None:
         """废弃尚未领取的选题；已领取或版本已变化时不修改。"""
         with closing(self._connect()) as conn, conn:
@@ -383,3 +639,24 @@ def _version(row: sqlite3.Row) -> ArticleVersion:
 
 def _review(row: sqlite3.Row) -> Review:
     return Review(row["id"], row["version_id"], row["decision"], row["account_id"], row["feedback"])
+
+
+def _delivery(row: sqlite3.Row) -> Delivery:
+    return Delivery(
+        row["id"],
+        row["review_id"],
+        row["account_id"],
+        row["status"],
+        row["upload_attempt_id"],
+        row["draft_attempt_id"],
+        row["thumb_media_id"],
+        row["draft_media_id"],
+        row["revision"],
+    )
+
+
+def _checked_resolution(media_id: str | None, confirmed_absent: bool) -> None:
+    if (media_id is not None and not media_id.strip()) or (
+        (media_id is not None) == confirmed_absent
+    ):
+        raise ValueError("必须提供远端 media_id，或明确确认不存在")
