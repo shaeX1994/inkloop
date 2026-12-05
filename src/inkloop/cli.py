@@ -116,9 +116,6 @@ def cmd_wechat_check(_: argparse.Namespace) -> int:
 
 
 TASK_NAME = "inkloop-daily"
-_UV_DAILY = re.compile(
-    r'(?i)^(?:"[^"]*[\\/]uv(?:\.exe)?"|(?:[^\s"\\]+[\\/])*uv(?:\.exe)?)\s+run\s+inkloop\s+daily$'
-)
 
 
 def _runs_daily(command: str, arguments: str) -> bool:
@@ -129,14 +126,34 @@ def _runs_daily(command: str, arguments: str) -> bool:
     if executable in {"uv", "uv.exe"}:
         return args == "run inkloop daily"
     if executable in {"cmd", "cmd.exe"}:
-        match = re.fullmatch(r"(?is)/c\s+(.+)", args)
-        if match is None:
+        if args[:2].lower() != "/c" or not args[2:3].isspace():
             return False
-        shell_command = match.group(1)
-        return (
-            _UV_DAILY.fullmatch(shell_command) is not None
-            or _UV_DAILY.fullmatch(shell_command.strip('"')) is not None
-        )
+        shell_command = args[2:].strip()
+        candidates = [shell_command]
+        if shell_command.startswith('"') and shell_command.endswith('"'):
+            candidates.append(shell_command[1:-1])
+        for candidate in candidates:
+            if candidate.startswith('"'):
+                end = candidate.find('"', 1)
+                if end == -1:
+                    continue
+                program, rest = candidate[1:end], candidate[end + 1 :]
+            else:
+                try:
+                    program, rest = candidate.split(maxsplit=1)
+                except ValueError:
+                    continue
+                if any(char in program for char in "&|<>^()"):
+                    continue
+            if program.replace("\\", "/").rsplit("/", 1)[-1].lower() in {
+                "uv",
+                "uv.exe",
+            } and rest.split() == [
+                "run",
+                "inkloop",
+                "daily",
+            ]:
+                return True
     return False
 
 

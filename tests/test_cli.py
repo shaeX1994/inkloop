@@ -71,6 +71,8 @@ def test_command_is_required() -> None:
         ("cmd.exe", "/c uv run inkloop daily", True),
         ("cmd.exe", '/c "uv run inkloop daily"', True),
         ("cmd.exe", '/c "C:\\tools\\uv.exe" run inkloop daily', True),
+        ("cmd.exe", '/c "C:\\Program Files\\uv.exe" run inkloop daily', True),
+        ("cmd.exe", r"/c C:\foo&bar\uv.exe run inkloop daily", False),
         (r"C:\tools\uv.exe", "run inkloop daily", True),
         (r"C:\tools\inkloop.exe", "daily", True),
         ("cmd.exe", "uv run inkloop daily", False),
@@ -86,3 +88,9 @@ def test_preflight_checks_scheduled_executable(
         f"<Arguments>{escape(arguments)}</Arguments></Exec></Actions></Task>"
     ).encode()
     assert cli._validate_schedule_xml(raw)[0] is expected
+
+
+def test_preflight_handles_long_repeated_path() -> None:
+    path = "!/" * 10_000 + "uv"
+    assert cli._runs_daily("cmd.exe", f"/c {path} run inkloop daily")
+    assert not cli._runs_daily("cmd.exe", f"/c {path} run inkloop doctor")
