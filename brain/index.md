@@ -18,3 +18,4 @@
 - [review-pipeline-bootstrap](review-learnings/review-pipeline-bootstrap.md)：审查流水线自身的坑（PR #1、#11：审批条件、必需检查、自动化退役）
 - [uncertain-external-writes](review-learnings/uncertain-external-writes.md)：外部写入结果未知时，以尝试 ID 绑定对账并区分请求前失败
 - [checkpoint-recovery-isolation](review-learnings/checkpoint-recovery-isolation.md)：逐项隔离损坏检查点与恢复失败，保住当天任务
+- [stable-creation-identity](review-learnings/stable-creation-identity.md)：创建请求的稳定 ID 由调用方持有，重试才不会生成重复记录
