@@ -20,13 +20,14 @@ uv run inkloop review-approve 2026-12-03 --file workspace/out/2026-12-03/article
 uv run inkloop draft-retry 2026-12-03
 ```
 
-若封面上传结果未知，系统会停在“待对账”，不会自动再次上传。人工核查微信永久素材后，
-从错误输出的“待核对尝试 ID”或 `workspace/out/YYYY-MM-DD/state.json` 的
-`upload_attempt_id` 读取当前 ID。使用
+若封面上传结果未知，系统会停在“待对账”，不会自动再次上传。先从错误输出的
+“待核对尝试 ID”或 `workspace/out/YYYY-MM-DD/state.json` 的 `upload_attempt_id`
+记录本次尝试 ID，再核查微信永久素材。使用记录下来的 ID 执行
 `upload-resolve YYYY-MM-DD --attempt-id ID --media-id MEDIA_ID` 记录已存在的素材，
 或将 `--media-id MEDIA_ID` 换成 `--confirmed-absent` 明确确认不存在。草稿提交结果未知时，
-系统先按标题和封面素材 ID 分页查找；仍无法确认则从错误输出或检查点的
-`draft_attempt_id` 读取 ID，再用 `draft-resolve` 和同样的参数核对。对账后运行
+系统先按标题和封面素材 ID 分页查找；仍无法确认则先从错误输出或检查点记录
+`draft_attempt_id`，再核查远端，并用记录的 ID 执行 `draft-resolve`。核查期间若
+当前尝试 ID 已变化，必须重新核查当前尝试，不能沿用旧结论。对账后运行
 `draft-retry`。每次写入尝试都有新的 ID；较早尝试的 ID 不能解除当前待核对状态。
 升级前已处于待核对状态的检查点没有尝试 ID：确认当前检查点确实没有对应的
 `*_attempt_id` 后，使用 `--attempt-id legacy` 对账。此值仅适用于无 ID 的旧记录；

@@ -212,7 +212,7 @@ def _states(out_dir: Path, failures: list[DailyResult] | None = None) -> list[St
     return states
 
 
-def _restore_orphan_claims(workspace: Path, today: str) -> None:
+def _restore_orphan_claims(workspace: Path, today: str, failures: list[DailyResult]) -> None:
     """恢复已标记领取、却在写检查点前退出的旧任务。"""
     topics_file = workspace / "topics.md"
     if not topics_file.is_file():
@@ -223,7 +223,15 @@ def _restore_orphan_claims(workspace: Path, today: str) -> None:
         if match and claim and claim.group(1) < today:
             path = workspace / "out" / claim.group(1) / "state.json"
             if not path.exists():
-                State(path.parent).set("topic", CLAIM.sub("", match.group(1)).strip())
+                try:
+                    State(path.parent).set("topic", CLAIM.sub("", match.group(1)).strip())
+                except (OSError, ValueError, UnicodeError) as e:
+                    log.error(  # noqa: TRY400 - 异常详情可能包含个人数据
+                        "恢复旧领取失败：%s（异常类型：%s）", path.parent.name, type(e).__name__
+                    )
+                    failures.append(
+                        DailyResult("failed", "恢复旧领取失败，请检查目录权限", path.parent)
+                    )
 
 
 def find_unfinished(out_dir: Path) -> State | None:
@@ -269,7 +277,7 @@ def run_daily(
             # 先恢复更早日期未完成的任务，避免它们永久停在断点上。
             # 恢复结果不决定今天的主状态，但失败要带回去供 CLI 告警。
             recovery_failures: list[DailyResult] = []
-            _restore_orphan_claims(workspace, today)
+            _restore_orphan_claims(workspace, today, recovery_failures)
             for older in _states(out_dir, recovery_failures):
                 if older.dir.name >= today:
                     continue

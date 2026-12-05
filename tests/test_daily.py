@@ -790,6 +790,32 @@ def test_orphan_claim_is_recovered_without_reclaiming_todays_topic(tmp_path: Pat
     assert _run(ws).status == "awaiting_review"
 
 
+def test_unwritable_orphan_claim_does_not_block_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inkloop.core import daily as daily_mod
+
+    ws = _ws(tmp_path)
+    (ws / "topics.md").write_text(
+        "- [ ] 旧题 <!-- inkloop:2026-12-01 -->\n- [ ] 今日题\n", encoding="utf-8"
+    )
+    original_set = daily_mod.State.set
+
+    def fail_old_topic(state: Any, key: str, value: Any) -> None:
+        if state.dir.name == "2026-12-01" and key == "topic":
+            raise PermissionError("旧目录不可写")
+        original_set(state, key, value)
+
+    monkeypatch.setattr(daily_mod.State, "set", fail_old_topic)
+    result = _run(ws)
+
+    assert result.status == "awaiting_review"
+    assert _state(ws)["topic"] == "今日题"
+    assert [(failure.status, failure.out_dir) for failure in result.recovery_failures] == [
+        ("failed", ws / "out" / "2026-12-01")
+    ]
+
+
 def test_review_backlog_pauses_new_topic(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     assert _run(ws).status == "awaiting_review"
