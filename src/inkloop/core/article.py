@@ -48,6 +48,19 @@ class Article:
         )
 
 
+def checked_article(article: Article) -> Article:
+    """校验人工审定稿与公众号草稿的共同内容边界。"""
+    if not article.title.strip() or len(article.title) > TITLE_MAX:
+        raise ArticleError("审定标题不能为空且不得超过公众号上限")
+    if not article.cover_phrase.strip() or len(article.cover_phrase) > PHRASE_MAX:
+        raise ArticleError("封面短语不能为空且不得超过上限")
+    if not article.digest.strip() or len(article.digest) > DIGEST_MAX:
+        raise ArticleError("摘要不能为空且不得超过上限")
+    if not article.body.strip():
+        raise ArticleError("审定正文不能为空")
+    return article
+
+
 def count_chars(text: str) -> int:
     """按公众号读者感知的"字数"：去掉空白和 Markdown 标记后的字符数。"""
     return len(re.sub(r"[\s#*>`-]", "", text))

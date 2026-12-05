@@ -28,11 +28,9 @@ else:
     import fcntl
 
 from inkloop.core.article import (
-    DIGEST_MAX,
-    PHRASE_MAX,
-    TITLE_MAX,
     Article,
     ArticleError,
+    checked_article,
     render_html,
     write_and_refine,
 )
@@ -397,22 +395,10 @@ def _checked_day(day: str) -> str:
     return day
 
 
-def _checked_article(article: Article) -> Article:
-    if not article.title.strip() or len(article.title) > TITLE_MAX:
-        raise ArticleError("审定标题不能为空且不得超过公众号上限")
-    if not article.cover_phrase.strip() or len(article.cover_phrase) > PHRASE_MAX:
-        raise ArticleError("封面短语不能为空且不得超过上限")
-    if not article.digest.strip() or len(article.digest) > DIGEST_MAX:
-        raise ArticleError("摘要不能为空且不得超过上限")
-    if not article.body.strip():
-        raise ArticleError("审定正文不能为空")
-    return article
-
-
 def approve_review(workspace: Path, day: str, reviewed_article: Article) -> None:
     """仅由人工审稿入口调用；保留初稿，另存审定稿供后续排版与投递。"""
     day = _checked_day(day)
-    article = _checked_article(reviewed_article)
+    article = checked_article(reviewed_article)
     with workspace_lock(workspace / "out" / ".daily.lock"):
         state = State(workspace / "out" / day)
         if not state.get("article") and not state.get("candidate"):
@@ -447,7 +433,7 @@ def publish_approved(
             approved = state.get("approved_article")
             if not state.get("review_approved") or not isinstance(approved, dict):
                 return DailyResult("failed", "稿件尚未经过人工批准，不得存入草稿箱", state.dir)
-            article = _checked_article(Article.from_dict(approved))
+            article = checked_article(Article.from_dict(approved))
             content = render_html(article)  # 后续排版器接在这里、微信提交之前
             _atomic_write(state.dir / "article.html", content)
             failure = _cover_and_publish(

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from inkloop.core.article import Article
+from inkloop.core.article import Article, ArticleError
 from inkloop.core.sqlite_state import SqliteState
 
 
@@ -70,6 +70,8 @@ def test_rejection_allows_new_version_but_old_version_cannot_be_approved(tmp_pat
     revising = store.get_task(task_id)
     assert revising is not None
     assert revising.status == "revising"
+    with pytest.raises(ValueError, match="已经审定"):
+        store.transition(task_id, revising.revision, "awaiting_review")
     new = store.save_version("version-two", task_id, 2, _article("第二版"))
     assert store.transition(task_id, revising.revision, "awaiting_review") is not None
 
@@ -78,6 +80,33 @@ def test_rejection_allows_new_version_but_old_version_cannot_be_approved(tmp_pat
     assert store.get_review("review-stale") is None
     approved = store.record_review("review-approved", new.id, "approved", "wechat-account")
     assert approved.version_id == new.id
+
+
+def test_task_needs_version_before_entering_review(tmp_path: Path) -> None:
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    task_id = _task(store)
+    task = store.get_task(task_id)
+    assert task is not None
+    with pytest.raises(ValueError, match="没有待审"):
+        store.transition(task_id, task.revision, "awaiting_review")
+    assert store.get_task(task_id) == task
+
+
+def test_invalid_version_cannot_be_approved(tmp_path: Path) -> None:
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    task_id = _task(store)
+    version = store.save_version("version-invalid", task_id, 1, _article(""))
+    task = store.get_task(task_id)
+    assert task is not None
+    waiting = store.transition(task_id, task.revision, "awaiting_review")
+    assert waiting is not None
+
+    with pytest.raises(ArticleError, match="标题不能为空"):
+        store.record_review("review-invalid", version.id, "approved", "wechat-account")
+    assert store.get_review("review-invalid") is None
+    assert store.get_task(task_id) == waiting
 
 
 def test_review_and_state_update_roll_back_together(tmp_path: Path) -> None:

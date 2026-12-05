@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from inkloop.core.article import Article
+from inkloop.core.article import Article, checked_article
 
 TaskStatus = Literal["writing", "awaiting_review", "revising", "approved", "drafted", "discarded"]
 Status = Literal["pending"] | TaskStatus
@@ -225,7 +225,8 @@ class SqliteState:
                     raise ValueError("审稿 ID 已用于不同决定")
                 return review
             version = conn.execute(
-                "SELECT task_id, number FROM article_versions WHERE id = ?", (version_id,)
+                "SELECT task_id, number, article_json FROM article_versions WHERE id = ?",
+                (version_id,),
             ).fetchone()
             if version is None:
                 raise ValueError("稿件版本不存在")
@@ -235,6 +236,8 @@ class SqliteState:
             ).fetchone()[0]
             if version["number"] != latest:
                 raise ValueError("不能审定旧稿件版本")
+            if decision == "approved":
+                checked_article(Article.from_dict(json.loads(version["article_json"])))
             task_row = conn.execute(
                 "SELECT * FROM tasks WHERE id = ?", (version["task_id"],)
             ).fetchone()
@@ -332,6 +335,19 @@ class SqliteState:
             current = _task(row)
             if status not in _NEXT[current.status]:
                 raise ValueError("非法状态跳转")
+            if status == "awaiting_review":
+                latest = conn.execute(
+                    "SELECT id FROM article_versions WHERE task_id = ? "
+                    "ORDER BY number DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if latest is None:
+                    raise ValueError("没有待审的稿件版本")
+                reviewed = conn.execute(
+                    "SELECT 1 FROM reviews WHERE version_id = ?", (latest["id"],)
+                ).fetchone()
+                if reviewed is not None:
+                    raise ValueError("最新稿件版本已经审定")
             topic = conn.execute(
                 "UPDATE topics SET status = ?, revision = revision + 1 "
                 "WHERE id = ? AND status = ? AND revision = ?",
