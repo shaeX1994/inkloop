@@ -78,6 +78,19 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
     delivery_id TEXT NOT NULL REFERENCES deliveries(id),
     kind TEXT NOT NULL CHECK (kind IN ('upload', 'draft'))
 );
+CREATE TABLE IF NOT EXISTS legacy_migrations (
+    id TEXT NOT NULL PRIMARY KEY,
+    backup_name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS legacy_checkpoints (
+    day TEXT NOT NULL PRIMARY KEY REFERENCES tasks(day),
+    state_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS legacy_drafts (
+    day TEXT NOT NULL PRIMARY KEY REFERENCES tasks(day),
+    draft_media_id TEXT NOT NULL,
+    thumb_media_id TEXT
+);
 """
 
 
