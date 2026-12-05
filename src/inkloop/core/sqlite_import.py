@@ -79,10 +79,12 @@ def _status(state: dict[str, Any]) -> str:
         or state.get("draft_pending")
     ):
         raise ValueError("存在待投递的旧任务，需先在旧流程完成或人工对账")
-    return "awaiting_review" if state.get("article") or state.get("candidate") else "writing"
+    return "awaiting_review" if state.get("article") else "writing"
 
 
 def _link_topics(topics: list[_Topic], states: dict[str, dict[str, Any]]) -> dict[str, _Topic]:
+    if any(topic.status == "drafted" and topic.day not in states for topic in topics):
+        raise ValueError("已完成选题缺少对应的旧检查点")
     by_day = {topic.day: topic for topic in topics if topic.day is not None}
     if len(by_day) != sum(topic.day is not None for topic in topics):
         raise ValueError("多个旧选题绑定同一日期")
@@ -133,7 +135,9 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
             if previous is not None:
                 if previous["backup_name"] != backup.name:
                     raise ValueError("旧数据已迁移，当前工作区内容与迁移快照不同")
-                return ImportResult(backup, len(topics), len(states), True)
+                topic_count = conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
+                task_count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+                return ImportResult(backup, topic_count, task_count, True)
             if conn.execute("SELECT 1 FROM topics LIMIT 1").fetchone() is not None:
                 raise ValueError("SQLite 已有选题，不能覆盖现有业务状态")
 
@@ -156,7 +160,9 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
                     "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
                     (day, json.dumps(state, ensure_ascii=False, sort_keys=True)),
                 )
-                article_data = state.get("article") or state.get("candidate")
+                article_data = (
+                    state.get("approved_article") or state.get("article") or state.get("candidate")
+                )
                 if article_data:
                     if not isinstance(article_data, dict):
                         raise ValueError("旧稿件结构无效")

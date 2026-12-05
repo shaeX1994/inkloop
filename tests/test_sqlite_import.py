@@ -56,6 +56,64 @@ def test_import_preserves_pending_review_and_historic_draft(tmp_path: Path) -> N
     assert import_legacy_workspace(workspace).already_imported is True
 
 
+def test_incomplete_candidate_remains_writing(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _state(workspace, "2026-12-02", {"topic": "选题", "candidate": _article(), "phase": "judge"})
+
+    result = import_legacy_workspace(workspace)
+    assert result.topics == 1
+    assert SqliteState(workspace).get_task("legacy-task-2026-12-02").status == "writing"
+    assert import_legacy_workspace(workspace).topics == 1
+
+
+def test_drafted_import_uses_reviewed_article(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    initial = _article()
+    reviewed = {**initial, "title": "审定标题"}
+    _state(
+        workspace,
+        "2026-12-02",
+        {
+            "topic": "选题",
+            "article": initial,
+            "approved_article": reviewed,
+            "review_approved": True,
+            "draft_media_id": "draft-old",
+        },
+    )
+
+    import_legacy_workspace(workspace)
+    version = SqliteState(workspace).get_version("legacy-version-2026-12-02")
+    assert version is not None
+    assert version.article.title == "审定标题"
+
+
+def test_completed_topic_without_checkpoint_is_rejected(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [x] 已存稿 <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="缺少对应"):
+        import_legacy_workspace(workspace)
+
+
+def test_import_rejects_linked_database(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    external = tmp_path / "unrelated.db"
+    external.write_bytes(b"original")
+    try:
+        (workspace / "inkloop.db").symlink_to(external)
+    except OSError:
+        pytest.skip("当前平台不允许创建文件符号链接")
+
+    with pytest.raises(ValueError, match="符号链接"):
+        import_legacy_workspace(workspace)
+    assert external.read_bytes() == b"original"
+
+
 def test_import_rejects_changed_source_after_commit(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
