@@ -7,6 +7,7 @@ license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.7",
+    "pillow>=10.4",
     "tzdata>=2024.1; sys_platform == 'win32'",  # Windows 没有系统时区库
 ]
 
@@ -109,6 +110,14 @@ allow_indirect_imports = false
 [[tool.importlinter.contracts]]
 name = "厂商 SDK 与网络库只能在 adapters 中导入"
 type = "forbidden"
-source_modules = ["inkloop.core", "inkloop.ports", "inkloop.cli", "inkloop.config", "inkloop.redaction"]
+# cli 是组装入口，必须构造 adapters（间接依赖网络库），所以单列在下一条契约里只禁直接导入。
+source_modules = ["inkloop.core", "inkloop.ports", "inkloop.config", "inkloop.redaction"]
 forbidden_modules = ["google", "openai", "lark_oapi", "httpx", "requests", "urllib"]
 allow_indirect_imports = false
+
+[[tool.importlinter.contracts]]
+name = "cli 只组装 adapters，自身不直接导入厂商 SDK 与网络库"
+type = "forbidden"
+source_modules = ["inkloop.cli"]
+forbidden_modules = ["google", "openai", "lark_oapi", "httpx", "requests", "urllib"]
+allow_indirect_imports = true
