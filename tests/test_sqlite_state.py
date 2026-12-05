@@ -9,6 +9,7 @@ from threading import Barrier
 
 import pytest
 
+from inkloop.core.article import Article
 from inkloop.core.sqlite_state import SqliteState
 
 
@@ -82,6 +83,7 @@ def test_transition_requires_current_revision_and_legal_edge(tmp_path: Path) -> 
         store.transition(task.id, task.revision, "drafted")
     assert store.get_task(task.id) == task
 
+    store.save_version("version-task", task.id, 1, Article("题", "封面", "摘要", "正文"))
     awaiting = store.transition(task.id, task.revision, "awaiting_review")
     assert awaiting is not None
     assert awaiting.revision == task.revision + 1
@@ -141,6 +143,7 @@ def test_inconsistent_topic_revision_rolls_back_transition(tmp_path: Path) -> No
     store.create_topic("topic-rollback", "题目")
     task = store.claim_next("2026-12-05")
     assert task is not None
+    store.save_version("version-rollback", task.id, 1, Article("题", "封面", "摘要", "正文"))
     with sqlite3.connect(store.path) as conn:
         conn.execute("UPDATE topics SET revision = revision + 1 WHERE id = ?", (task.topic_id,))
 
