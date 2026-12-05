@@ -43,6 +43,7 @@ from inkloop.core.daily import (
     retry_approved,
     run_daily,
 )
+from inkloop.core.sqlite_migration import create_legacy_backup
 from inkloop.redaction import redact, setup_logging
 
 log = logging.getLogger("inkloop")
@@ -51,6 +52,19 @@ log = logging.getLogger("inkloop")
 def _out(text: str) -> None:
     """CLI 输出统一走脱敏。"""
     print(redact(text))
+
+
+def cmd_migration_backup(_: argparse.Namespace) -> int:
+    try:
+        backup = create_legacy_backup(workspace_path())
+    except (Busy, OSError, ValueError) as error:
+        log.error(  # noqa: TRY400 - 异常详情可能包含个人数据
+            "旧数据备份失败（%s）", type(error).__name__
+        )
+        _out("旧数据备份失败，请检查工作区和日志")
+        return 1
+    _out(f"旧数据已备份：{backup}")
+    return 0
 
 
 def _safe_article_id(out_dir: Path | None) -> str | None:
@@ -567,6 +581,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="inkloop")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="检查配置（不输出密钥）").set_defaults(func=cmd_doctor)
+    sub.add_parser("migrate-backup", help="备份旧选题和检查点以准备 SQLite 迁移").set_defaults(
+        func=cmd_migration_backup
+    )
     sub.add_parser("wechat-check", help="检查公众号接口连通性").set_defaults(func=cmd_wechat_check)
     sub.add_parser("preflight", help="无人值守运行前的检查清单").set_defaults(func=cmd_preflight)
     sub.add_parser("daily", help="写今天的文章并等待人工审稿（可重复执行）").set_defaults(
