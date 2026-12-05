@@ -16,3 +16,5 @@
 - [windows-portability](review-learnings/windows-portability.md)：Windows 上的目录、编码、时区差异
 - [diagnostics-must-not-echo-input](review-learnings/diagnostics-must-not-echo-input.md)：报错信息不回显用户输入
 - [review-pipeline-bootstrap](review-learnings/review-pipeline-bootstrap.md)：审查流水线自身的坑（PR #1、#11：审批条件、必需检查、自动化退役）
+- [uncertain-external-writes](review-learnings/uncertain-external-writes.md)：外部写入结果未知时，以尝试 ID 绑定对账并区分请求前失败
+- [checkpoint-recovery-isolation](review-learnings/checkpoint-recovery-isolation.md)：逐项隔离损坏检查点与恢复失败，保住当天任务
