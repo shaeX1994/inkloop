@@ -591,6 +591,14 @@ class SqliteState:
             current = _task(row)
             if status not in _NEXT[current.status]:
                 raise ValueError("非法状态跳转")
+            if current.status == "approved" and status == "discarded":
+                delivery = conn.execute(
+                    "SELECT 1 FROM deliveries d JOIN reviews r ON r.id = d.review_id "
+                    "JOIN article_versions v ON v.id = r.version_id WHERE v.task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if delivery is not None:
+                    raise ValueError("投递已准备，不能废弃已批准任务")
             if status == "awaiting_review":
                 latest = conn.execute(
                     "SELECT id FROM article_versions WHERE task_id = ? "

@@ -38,6 +38,21 @@ def test_delivery_requires_approved_version_and_matching_account(tmp_path: Path)
     assert task is not None
     with pytest.raises(ValueError, match="非法状态跳转"):
         store.transition(task_id, task.revision, "drafted")
+    with pytest.raises(ValueError, match="投递已准备"):
+        store.transition(task_id, task.revision, "discarded")
+
+
+def test_approved_task_can_be_discarded_before_delivery(tmp_path: Path) -> None:
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    _, task_id, review_id = _approved(store)
+    task = store.get_task(task_id)
+    assert task is not None
+    discarded = store.transition(task_id, task.revision, "discarded")
+    assert discarded is not None
+    assert discarded.status == "discarded"
+    with pytest.raises(ValueError, match="未处于已批准"):
+        store.prepare_delivery("delivery-one", review_id, "account-a")
 
 
 def test_rejected_review_cannot_prepare_delivery(tmp_path: Path) -> None:
@@ -79,6 +94,7 @@ def test_stale_write_confirmation_cannot_clear_new_attempt(tmp_path: Path) -> No
 
     second = store.begin_upload(delivery.id, absent.revision, "upload-b")
     assert second is not None
+    assert second.should_send is True
     with pytest.raises(ValueError, match="尝试 ID"):
         store.resolve_upload(delivery.id, "upload-a", "old-thumb")
     assert store.get_delivery(delivery.id) == second.delivery
@@ -98,12 +114,14 @@ def test_stale_write_confirmation_cannot_clear_new_attempt(tmp_path: Path) -> No
         store.begin_draft(delivery.id, draft_absent.revision, "draft-a")
     draft_second = store.begin_draft(delivery.id, draft_absent.revision, "draft-b")
     assert draft_second is not None
+    assert draft_second.should_send is True
     with pytest.raises(ValueError, match="尝试 ID"):
         store.resolve_draft(delivery.id, "draft-a", "old-draft")
 
     complete = store.resolve_draft(delivery.id, "draft-b", "draft-current")
     assert complete.status == "drafted"
     assert complete.draft_media_id == "draft-current"
+    assert store.get_delivery(delivery.id) == complete
     task = store.get_task(task_id)
     topic = store.get_topic(topic_id)
     assert task is not None
