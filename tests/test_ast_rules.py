@@ -82,6 +82,13 @@ def test_empty_except(body: str, expected: list[str]) -> None:
     assert _codes("src/inkloop/core/x.py", src) == expected
 
 
+def test_sqlite_delivery_mutations_require_locked_boundary() -> None:
+    for method in ("begin_upload", "begin_draft", "resolve_upload", "resolve_draft"):
+        source = f"store.{method}\n"
+        assert _codes("src/inkloop/cli.py", source) == ["AST004"]
+        assert _codes("src/inkloop/core/sqlite_delivery.py", source) == []
+
+
 def test_waiver_requires_rule_and_reason() -> None:
     assert (
         _codes("src/inkloop/core/x.py", "k.get_secret_value()  # ast-ok: AST001 迁移期临时\n") == []
