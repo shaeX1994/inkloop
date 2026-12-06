@@ -18,6 +18,7 @@ from PIL import ImageFont
 
 from inkloop import __version__
 from inkloop.adapters.feishu import FeishuNotifier, public_ip
+from inkloop.adapters.feishu_topics import FeishuTopicLibrary
 from inkloop.adapters.llm import GeminiWriter, OpenAIJudge
 from inkloop.adapters.wechat import WeChatClient
 from inkloop.config import (
@@ -42,9 +43,12 @@ from inkloop.core.daily import (
     resolve_upload,
     retry_approved,
     run_daily,
+    workspace_lock,
 )
 from inkloop.core.sqlite_import import import_legacy_workspace
 from inkloop.core.sqlite_migration import create_legacy_backup
+from inkloop.core.sqlite_state import SqliteState
+from inkloop.core.topic_sync import sync_topics
 from inkloop.redaction import redact, setup_logging
 
 log = logging.getLogger("inkloop")
@@ -112,6 +116,37 @@ def cmd_doctor(_: argparse.Namespace) -> int:
         _out(f"[x] {e}")
 
     return 0 if ok else 1
+
+
+def cmd_topics_sync(_: argparse.Namespace) -> int:
+    """将飞书选题编辑同步到已迁移的 SQLite 工作区。"""
+    try:
+        settings, secrets = load_settings(), load_secrets()
+        base_token = settings.feishu.topic_base_token
+        table_id = settings.feishu.topic_table_id
+        if secrets.feishu is None or base_token is None or table_id is None:
+            _out("飞书选题库配置不完整")
+            return 1
+        workspace = workspace_path()
+        store = SqliteState(workspace)
+        if not store.path.is_file() or not store.has_legacy_migration():
+            _out("SQLite 数据库尚未迁移，请先完成旧数据导入")
+            return 1
+        store.initialize()
+        library = FeishuTopicLibrary(
+            secrets.feishu.app_id, secrets.feishu.app_secret, base_token, table_id
+        )
+        with workspace_lock(workspace / "out" / ".daily.lock"):
+            result = sync_topics(store, library)
+    except Exception:
+        log.exception("飞书选题同步失败")
+        _out("飞书选题同步失败，请检查配置、权限和日志")
+        return 1
+    _out(
+        f"飞书选题同步完成：新增 {result.created}，更新 {result.updated}，"
+        f"废弃 {result.discarded}，回写 {result.written_back}"
+    )
+    return 0
 
 
 def _utf8_stdio() -> None:
@@ -595,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="inkloop")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor", help="检查配置（不输出密钥）").set_defaults(func=cmd_doctor)
+    sub.add_parser("topics-sync", help="同步飞书选题库到 SQLite").set_defaults(func=cmd_topics_sync)
     sub.add_parser("migrate-backup", help="备份旧选题和检查点以准备 SQLite 迁移").set_defaults(
         func=cmd_migration_backup
     )

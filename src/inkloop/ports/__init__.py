@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -42,3 +43,19 @@ class Publisher(Protocol):
     def find_draft(self, title: str, thumb_media_id: str) -> str | None:
         """分页按标题与本次封面素材核对，返回唯一匹配的草稿。"""
         ...
+
+
+@dataclass(frozen=True)
+class RemoteTopic:
+    record_id: str
+    topic_id: str | None
+    title: str
+    priority: int
+    source: str | None
+    status: str
+
+
+class TopicLibrary(Protocol):
+    def list_topics(self) -> list[RemoteTopic]: ...
+
+    def update_topic(self, record_id: str, topic_id: str, status: str | None) -> None: ...

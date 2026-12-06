@@ -146,6 +146,8 @@ class WeChatSettings(_Strict):
 class FeishuSettings(_Strict):
     alert_receive_id: NonEmptyStr | None = None
     alert_receive_id_type: Literal["chat_id", "open_id"] = "chat_id"
+    topic_base_token: NonEmptyStr | None = None
+    topic_table_id: NonEmptyStr | None = None
 
 
 class Settings(_Strict):
