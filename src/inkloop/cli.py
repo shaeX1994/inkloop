@@ -43,6 +43,7 @@ from inkloop.core.daily import (
     retry_approved,
     run_daily,
 )
+from inkloop.core.sqlite_import import import_legacy_workspace
 from inkloop.core.sqlite_migration import create_legacy_backup
 from inkloop.redaction import redact, setup_logging
 
@@ -64,6 +65,19 @@ def cmd_migration_backup(_: argparse.Namespace) -> int:
         _out("旧数据备份失败，请检查工作区和日志")
         return 1
     _out(f"旧数据已备份：{backup}")
+    return 0
+
+
+def cmd_migration_import(_: argparse.Namespace) -> int:
+    try:
+        result = import_legacy_workspace(workspace_path())
+    except Exception as error:  # noqa: BLE001 - 迁移边界统一报告，避免回显个人数据
+        log.error(  # noqa: TRY400 - 异常详情可能包含个人数据
+            "旧数据导入失败（%s）", type(error).__name__
+        )
+        _out("旧数据导入失败，请检查工作区和日志")
+        return 1
+    _out(f"已导入旧数据：{result.topics} 个选题、{result.tasks} 个任务")
     return 0
 
 
@@ -583,6 +597,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("doctor", help="检查配置（不输出密钥）").set_defaults(func=cmd_doctor)
     sub.add_parser("migrate-backup", help="备份旧选题和检查点以准备 SQLite 迁移").set_defaults(
         func=cmd_migration_backup
+    )
+    sub.add_parser("migrate-import", help="把旧选题和检查点导入 SQLite").set_defaults(
+        func=cmd_migration_import
     )
     sub.add_parser("wechat-check", help="检查公众号接口连通性").set_defaults(func=cmd_wechat_check)
     sub.add_parser("preflight", help="无人值守运行前的检查清单").set_defaults(func=cmd_preflight)
