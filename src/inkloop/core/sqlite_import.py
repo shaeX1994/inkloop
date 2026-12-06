@@ -79,7 +79,10 @@ def _status(state: dict[str, Any]) -> str:
         or state.get("draft_pending")
     ):
         raise ValueError("存在待投递的旧任务，需先在旧流程完成或人工对账")
-    return "awaiting_review" if state.get("article") else "writing"
+    complete_best = (
+        state.get("phase") == "complete" and state.get("best") and state.get("score") is not None
+    )
+    return "awaiting_review" if state.get("article") or complete_best else "writing"
 
 
 def _link_topics(topics: list[_Topic], states: dict[str, dict[str, Any]]) -> dict[str, _Topic]:
@@ -130,14 +133,13 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
         with closing(store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             previous = conn.execute(
-                "SELECT backup_name FROM legacy_migrations WHERE id = 'v1'"
+                "SELECT backup_name, topics_count, tasks_count "
+                "FROM legacy_migrations WHERE id = 'v1'"
             ).fetchone()
             if previous is not None:
                 if previous["backup_name"] != backup.name:
                     raise ValueError("旧数据已迁移，当前工作区内容与迁移快照不同")
-                topic_count = conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
-                task_count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-                return ImportResult(backup, topic_count, task_count, True)
+                return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
             if conn.execute("SELECT 1 FROM topics LIMIT 1").fetchone() is not None:
                 raise ValueError("SQLite 已有选题，不能覆盖现有业务状态")
 
@@ -161,7 +163,10 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
                     (day, json.dumps(state, ensure_ascii=False, sort_keys=True)),
                 )
                 article_data = (
-                    state.get("approved_article") or state.get("article") or state.get("candidate")
+                    state.get("approved_article")
+                    or state.get("article")
+                    or (state.get("best") if state.get("phase") == "complete" else None)
+                    or state.get("candidate")
                 )
                 if article_data:
                     if not isinstance(article_data, dict):
@@ -183,7 +188,8 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
                         (day, state["draft_media_id"], state.get("thumb_media_id")),
                     )
             conn.execute(
-                "INSERT INTO legacy_migrations(id, backup_name) VALUES ('v1', ?)",
-                (backup.name,),
+                "INSERT INTO legacy_migrations(id, backup_name, topics_count, tasks_count) "
+                "VALUES ('v1', ?, ?, ?)",
+                (backup.name, len(topics), len(states)),
             )
     return ImportResult(backup, len(topics), len(states), False)

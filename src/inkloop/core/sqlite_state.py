@@ -80,7 +80,9 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
 );
 CREATE TABLE IF NOT EXISTS legacy_migrations (
     id TEXT NOT NULL PRIMARY KEY,
-    backup_name TEXT NOT NULL
+    backup_name TEXT NOT NULL,
+    topics_count INTEGER NOT NULL,
+    tasks_count INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS legacy_checkpoints (
     day TEXT NOT NULL PRIMARY KEY REFERENCES tasks(day),

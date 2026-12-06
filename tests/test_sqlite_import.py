@@ -66,6 +66,61 @@ def test_incomplete_candidate_remains_writing(tmp_path: Path) -> None:
     assert import_legacy_workspace(workspace).topics == 1
 
 
+def test_completed_review_checkpoint_imports_best_article_for_review(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    best = {**_article(), "title": "最佳稿"}
+    candidate = {**_article(), "title": "未提升的候选稿"}
+    _state(
+        workspace,
+        "2026-12-02",
+        {
+            "topic": "选题",
+            "phase": "complete",
+            "best": best,
+            "candidate": candidate,
+            "score": 4.1,
+        },
+    )
+
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    task = store.get_task("legacy-task-2026-12-02")
+    version = store.get_version("legacy-version-2026-12-02")
+    assert task is not None
+    assert task.status == "awaiting_review"
+    assert version is not None
+    assert version.article.title == "最佳稿"
+
+
+def test_incomplete_best_checkpoint_remains_writing(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "选题", "phase": "judge", "best": _article(), "score": 4.1},
+    )
+
+    import_legacy_workspace(workspace)
+    task = SqliteState(workspace).get_task("legacy-task-2026-12-02")
+    assert task is not None
+    assert task.status == "writing"
+
+
+def test_retry_preserves_original_import_counts_after_new_business_topic(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] 旧选题\n", encoding="utf-8")
+
+    first = import_legacy_workspace(workspace)
+    assert (first.topics, first.tasks) == (1, 0)
+    store = SqliteState(workspace)
+    store.create_topic("new-topic", "迁移后的新选题")
+
+    retry = import_legacy_workspace(workspace)
+    assert (retry.topics, retry.tasks, retry.already_imported) == (1, 0, True)
+    assert store.get_topic("new-topic") is not None
+
+
 def test_drafted_import_uses_reviewed_article(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     initial = _article()
