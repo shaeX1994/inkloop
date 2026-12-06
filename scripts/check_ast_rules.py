@@ -8,6 +8,7 @@
   （`import httpx as hx`、`from httpx import Client`、`from urllib.request import urlopen as uo`）。
   用 `**kwargs` 传参无法静态证明带了超时，同样报错。
 - AST003 不允许空的异常处理：except 块只有 `...` 或只有字符串（ruff 已覆盖 pass / continue）。
+- AST004 SQLite 投递尝试及对账只能经 `core/sqlite_delivery.py` 调用，防止运行代码绕过跨进程锁。
 
 单行豁免：在该行末尾写 `# ast-ok: AST00x 理由`，理由必填。
 
@@ -34,6 +35,7 @@ SECRET_ALLOWED_DIRS = ("src/inkloop/adapters/",)
 SECRET_ALLOWED_FUNCS = {"src/inkloop/config.py": {"_register_fields", "_non_empty_secret"}}
 HTTPX_FUNCS = {"get", "post", "put", "patch", "delete", "head", "options", "request", "stream"}
 HTTPX_CLIENTS = {"Client", "AsyncClient"}
+SQLITE_DELIVERY_MUTATIONS = {"begin_upload", "begin_draft", "resolve_upload", "resolve_draft"}
 _WAIVER = re.compile(r"#\s*ast-ok:\s*(AST\d{3})\s+\S")
 
 
@@ -149,6 +151,12 @@ class _Checker(ast.NodeVisitor):
             self._add(
                 node, "AST001", "密钥只能在 src/inkloop/adapters/ 中取值（其他地方传递 SecretStr）"
             )
+        if (
+            node.attr in SQLITE_DELIVERY_MUTATIONS
+            and self.rel_path.startswith("src/inkloop/")
+            and self.rel_path != "src/inkloop/core/sqlite_delivery.py"
+        ):
+            self._add(node, "AST004", "SQLite 投递与对账只能通过持有工作区锁的边界调用")
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
