@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 import pytest
 
 from inkloop.core.article import Article
-from inkloop.core.daily import Busy
+from inkloop.core.daily import Busy, workspace_lock
 from inkloop.core.sqlite_delivery import LockedDelivery
 from inkloop.core.sqlite_state import SqliteState
 from inkloop.ports import DefiniteWriteFailure
@@ -27,24 +28,39 @@ def _approved(tmp_path: Path) -> tuple[LockedDelivery, SqliteState, str]:
     assert store.transition(task.id, task.revision, "awaiting_review") is not None
     review = store.record_review("review", version.id, "approved", "account")
     delivery = store.prepare_delivery("delivery", review.id, "account")
-    return LockedDelivery(workspace, store), store, delivery.id
+    (tmp_path / "cover.jpg").write_bytes(b"image")
+    return LockedDelivery(store), store, delivery.id
 
 
 class _Publisher:
     def __init__(self) -> None:
         self.upload_calls = 0
         self.draft_calls = 0
+        self.last_article: dict[str, Any] | None = None
 
     def upload_image(self, path: Path) -> str:
         self.upload_calls += 1
         return "thumb"
 
+    def upload_image_bytes(self, filename: str, content: bytes) -> str:
+        assert filename == "cover.jpg"
+        assert content == b"image"
+        self.upload_calls += 1
+        return "thumb"
+
     def add_draft(self, article: dict[str, Any]) -> str:
         self.draft_calls += 1
+        self.last_article = article
         return "draft"
 
     def find_draft(self, title: str, thumb_media_id: str) -> str | None:
         return None
+
+
+def _hold_lock(lock_path: str, entered: Any, release: Any) -> None:
+    with workspace_lock(Path(lock_path)):
+        entered.set()
+        release.wait(10)
 
 
 def test_send_and_retry_use_one_attempt_without_duplicate_remote_write(tmp_path: Path) -> None:
@@ -58,11 +74,14 @@ def test_send_and_retry_use_one_attempt_without_duplicate_remote_write(tmp_path:
         delivery_id, 0, "upload-a", tmp_path / "cover.jpg", publisher
     )
     assert retry_upload is None
-    drafted = locked.submit_draft(delivery_id, uploaded.revision, "draft-a", {}, publisher)
+    drafted = locked.submit_draft(delivery_id, uploaded.revision, "draft-a", "作者", publisher)
     assert drafted is not None
     assert drafted.status == "drafted"
-    assert locked.submit_draft(delivery_id, uploaded.revision, "draft-a", {}, publisher) is None
+    assert locked.submit_draft(delivery_id, uploaded.revision, "draft-a", "作者", publisher) is None
     assert (publisher.upload_calls, publisher.draft_calls) == (1, 1)
+    assert publisher.last_article is not None
+    assert publisher.last_article["title"] == "标题"
+    assert "正文" in publisher.last_article["content"]
     assert store.get_delivery(delivery_id) == drafted
 
 
@@ -71,10 +90,10 @@ def test_paused_sender_blocks_manual_absence_and_new_attempt(tmp_path: Path) -> 
     entered, release = Event(), Event()
 
     class PausedPublisher(_Publisher):
-        def upload_image(self, path: Path) -> str:
+        def upload_image_bytes(self, filename: str, content: bytes) -> str:
             entered.set()
             assert release.wait(5)
-            return super().upload_image(path)
+            return super().upload_image_bytes(filename, content)
 
     publisher = PausedPublisher()
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -103,7 +122,7 @@ def test_uncertain_failure_keeps_attempt_for_manual_reconciliation(tmp_path: Pat
     locked, store, delivery_id = _approved(tmp_path)
 
     class UncertainPublisher(_Publisher):
-        def upload_image(self, path: Path) -> str:
+        def upload_image_bytes(self, filename: str, content: bytes) -> str:
             self.upload_calls += 1
             raise TimeoutError("unknown result")
 
@@ -138,7 +157,7 @@ def test_paused_draft_sender_blocks_manual_absence(tmp_path: Path) -> None:
     paused = PausedPublisher()
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(
-            locked.submit_draft, delivery_id, uploaded.revision, "draft-a", {}, paused
+            locked.submit_draft, delivery_id, uploaded.revision, "draft-a", "作者", paused
         )
         try:
             assert entered.wait(5)
@@ -159,7 +178,7 @@ def test_definite_failure_clears_pending_attempt_under_lock(tmp_path: Path) -> N
     locked, store, delivery_id = _approved(tmp_path)
 
     class RejectedPublisher(_Publisher):
-        def upload_image(self, path: Path) -> str:
+        def upload_image_bytes(self, filename: str, content: bytes) -> str:
             raise DefiniteWriteFailure("rejected")
 
     with pytest.raises(DefiniteWriteFailure):
@@ -168,3 +187,33 @@ def test_definite_failure_clears_pending_attempt_under_lock(tmp_path: Path) -> N
     assert ready is not None
     assert ready.status == "ready"
     assert ready.upload_attempt_id is None
+
+
+def test_unreadable_cover_never_starts_remote_attempt(tmp_path: Path) -> None:
+    locked, store, delivery_id = _approved(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        locked.upload_cover(delivery_id, 0, "upload-a", tmp_path / "missing.jpg", _Publisher())
+    ready = store.get_delivery(delivery_id)
+    assert ready is not None
+    assert ready.status == "ready"
+
+
+def test_another_process_cannot_reconcile_while_workspace_lock_is_held(tmp_path: Path) -> None:
+    locked, store, delivery_id = _approved(tmp_path)
+    assert locked.lock_path == store.path.parent / "out" / ".daily.lock"
+    pending = store.begin_upload(delivery_id, 0, "upload-a")
+    assert pending is not None
+    context = get_context("spawn")
+    entered, release = context.Event(), context.Event()
+    worker = context.Process(target=_hold_lock, args=(str(locked.lock_path), entered, release))
+    worker.start()
+    try:
+        assert entered.wait(10)
+        with pytest.raises(Busy):
+            locked.resolve_upload(delivery_id, "upload-a", None, confirmed_absent=True)
+    finally:
+        release.set()
+        worker.join(10)
+    assert worker.exitcode == 0
+    ready = locked.resolve_upload(delivery_id, "upload-a", None, confirmed_absent=True)
+    assert ready.status == "ready"
