@@ -115,16 +115,17 @@ def cmd_topics_sync(_: argparse.Namespace) -> int:
             return 1
         workspace = workspace_path()
         store = SqliteState(workspace)
-        if not store.path.is_file():
+        if not store.path.is_file() or not store.has_legacy_migration():
             _out("SQLite 数据库尚未迁移，请先完成旧数据导入")
             return 1
+        store.initialize()
         library = FeishuTopicLibrary(
             secrets.feishu.app_id, secrets.feishu.app_secret, base_token, table_id
         )
         with workspace_lock(workspace / "out" / ".daily.lock"):
             result = sync_topics(store, library)
-    except Exception as error:  # noqa: BLE001 - 外部响应不回显，避免泄露选题与凭据
-        log.error("飞书选题同步失败（%s）", type(error).__name__)  # noqa: TRY400
+    except Exception:
+        log.exception("飞书选题同步失败")
         _out("飞书选题同步失败，请检查配置、权限和日志")
         return 1
     _out(

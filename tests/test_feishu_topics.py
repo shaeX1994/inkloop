@@ -123,3 +123,49 @@ def test_unknown_api_failure_does_not_echo_remote_data(monkeypatch: pytest.Monke
     with pytest.raises(FeishuError, match="code=1254001") as error:
         library.list_topics()
     assert "personal text" not in str(error.value)
+
+
+def test_missing_priority_and_boolean_code_are_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    library = _library(monkeypatch)
+    monkeypatch.setattr(
+        "inkloop.adapters.feishu_topics.request_json",
+        lambda *args, **kwargs: {"code": False, "data": {"items": [], "has_more": False}},
+    )
+    with pytest.raises(FeishuError, match="响应格式"):
+        library.list_topics()
+
+    monkeypatch.setattr(
+        "inkloop.adapters.feishu_topics.request_json",
+        lambda *args, **kwargs: {
+            "code": 0,
+            "data": {
+                "items": [{"record_id": "rec-a", "fields": {"选题": "题", "状态": "待写"}}],
+                "has_more": False,
+            },
+        },
+    )
+    with pytest.raises(FeishuError, match="字段格式"):
+        library.list_topics()
+
+
+def test_expired_token_is_refreshed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    library = _library(monkeypatch)
+    library._auth._token = SecretStr("old-token")
+
+    def token(auth: FeishuNotifier) -> SecretStr:
+        if auth._token is None:
+            auth._token = SecretStr("new-token")
+        return auth._token
+
+    monkeypatch.setattr(FeishuNotifier, "_access_token", token)
+    headers: list[str] = []
+
+    def fake_request(url: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        headers.append(kwargs["headers"]["Authorization"])
+        if len(headers) == 1:
+            return {"code": 99991663}
+        return {"code": 0, "data": {"items": [], "has_more": False}}
+
+    monkeypatch.setattr("inkloop.adapters.feishu_topics.request_json", fake_request)
+    assert library.list_topics() == []
+    assert headers == ["Bearer old-token", "Bearer new-token"]

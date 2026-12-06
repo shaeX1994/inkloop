@@ -25,10 +25,10 @@ def _checked_records(records: list[RemoteTopic]) -> list[tuple[str, RemoteTopic]
     record_ids: set[str] = set()
     topic_ids: set[str] = set()
     for record in records:
-        topic_id = record.topic_id or f"feishu:{record.record_id}"
+        topic_id = f"feishu:{record.record_id}"
         if (
             not record.record_id.strip()
-            or not topic_id.strip()
+            or (record.topic_id is not None and record.topic_id != topic_id)
             or not record.title.strip()
             or isinstance(record.priority, bool)
             or not isinstance(record.priority, int)
@@ -58,19 +58,42 @@ def _update_pending(store: SqliteState, existing: Topic, record: RemoteTopic) ->
     return True
 
 
+def _validate_links(store: SqliteState, records: list[tuple[str, RemoteTopic]]) -> None:
+    for topic_id, record in records:
+        existing = store.get_topic(topic_id)
+        linked = store.get_topic_link(record.record_id)
+        if (existing is None and linked is not None) or (
+            existing is not None and linked != topic_id
+        ):
+            raise ValueError("飞书记录 ID 与无关本地选题冲突")
+        if existing is None and record.status not in {"pending", "discarded"}:
+            raise ValueError("飞书新选题不能直接进入执行状态")
+
+
+def _discard_deleted(store: SqliteState, present: set[str]) -> int:
+    discarded = 0
+    for record_id, topic_id in store.list_topic_links():
+        if record_id in present:
+            continue
+        existing = store.get_topic(topic_id)
+        if existing is not None and existing.status == "pending":
+            if store.discard_pending(topic_id, existing.revision) is None:
+                raise RuntimeError("飞书已删除选题的本地状态发生变化，请重试")
+            discarded += 1
+    return discarded
+
+
 def sync_topics(store: SqliteState, library: TopicLibrary) -> SyncResult:
     """先读完并校验整张表，再应用编辑；中断后重跑不会新增重复选题。"""
     records = _checked_records(library.list_topics())
-    for topic_id, record in records:
-        if store.get_topic(topic_id) is None and record.status not in {"pending", "discarded"}:
-            raise ValueError("飞书新选题不能直接进入执行状态")
+    _validate_links(store, records)
     created = updated = discarded = written_back = 0
     for topic_id, record in records:
         existing = store.get_topic(topic_id)
         if existing is None:
             if record.status == "pending":
-                store.create_topic(
-                    topic_id, record.title, priority=record.priority, source=record.source
+                store.create_remote_topic(
+                    record.record_id, record.title, record.priority, record.source
                 )
                 created += 1
             status = record.status
@@ -87,6 +110,9 @@ def sync_topics(store: SqliteState, library: TopicLibrary) -> SyncResult:
         else:
             status = existing.status
         if record.topic_id != topic_id or record.status != status:
-            library.update_topic(record.record_id, topic_id, status)
+            library.update_topic(
+                record.record_id, topic_id, status if record.status != status else None
+            )
             written_back += 1
+    discarded += _discard_deleted(store, {record.record_id for _, record in records})
     return SyncResult(created, updated, discarded, written_back)

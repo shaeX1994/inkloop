@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import re
 import time
+from math import isfinite
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from pydantic import SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictInt, ValidationError
 
 from inkloop.adapters.feishu import FeishuError, FeishuNotifier
 from inkloop.adapters.http import request_json
@@ -26,6 +27,29 @@ _STATUS_TO_REMOTE = {value: key for key, value in _STATUS_FROM_REMOTE.items()}
 _TOKEN = re.compile(r"[A-Za-z0-9_]+")
 _RETRY_CODES = {1254290, 1254291, 1254607, 1255040}
 _MAX_ATTEMPTS = 3
+_TOKEN_EXPIRED = 99991663
+
+
+class _Envelope(BaseModel):
+    model_config = ConfigDict(strict=True)
+    code: StrictInt
+    data: dict[str, Any] | None = None
+
+
+class _Page(BaseModel):
+    model_config = ConfigDict(strict=True)
+    items: list[dict[str, Any]]
+    has_more: bool
+    page_token: str | None = None
+
+
+class _Fields(BaseModel):
+    model_config = ConfigDict(strict=True)
+    topic_id: Any = Field(default=None, alias="记录 ID")
+    title: Any = Field(alias="选题")
+    priority: int | float = Field(alias="优先级")
+    source: Any = Field(default=None, alias="来源")
+    status: Any = Field(alias="状态")
 
 
 def _text(value: object) -> str:
@@ -50,24 +74,21 @@ def _record(item: object) -> RemoteTopic:
     if not isinstance(item, dict) or not isinstance(item.get("fields"), dict):
         raise FeishuError("飞书选题记录格式无效")
     record_id = item.get("record_id")
-    fields = item["fields"]
+    try:
+        fields = _Fields.model_validate(item["fields"])
+    except ValidationError:
+        raise FeishuError("飞书选题字段格式无效") from None
     if not isinstance(record_id, str) or not record_id:
         raise FeishuError("飞书选题记录缺少 ID")
-    priority = fields.get("优先级", 0)
-    if priority is None:
-        priority = 0
-    if isinstance(priority, bool) or not isinstance(priority, (int, float)):
+    priority = fields.priority
+    if not isfinite(priority) or int(priority) != priority:
         raise FeishuError("飞书选题优先级必须为整数")
-    if isinstance(priority, float) and not priority.is_integer():
-        raise FeishuError("飞书选题优先级必须为整数")
-    status = _STATUS_FROM_REMOTE.get(_text(fields.get("状态")))
+    status = _STATUS_FROM_REMOTE.get(_text(fields.status))
     if status is None:
         raise FeishuError("飞书选题状态不在已知列表中")
-    topic_id = _text(fields.get("记录 ID")) or None
-    source = _text(fields.get("来源")) or None
-    return RemoteTopic(
-        record_id, topic_id, _text(fields.get("选题")), int(priority), source, status
-    )
+    topic_id = _text(fields.topic_id) or None
+    source = _text(fields.source) or None
+    return RemoteTopic(record_id, topic_id, _text(fields.title), int(priority), source, status)
 
 
 class FeishuTopicLibrary:
@@ -80,23 +101,29 @@ class FeishuTopicLibrary:
     def _call(
         self, url: str, *, method: str, payload: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        headers = {"Authorization": f"Bearer {self._auth._access_token().get_secret_value()}"}
+        refreshed = False
         for attempt in range(_MAX_ATTEMPTS):
-            response = request_json(
+            headers = {"Authorization": f"Bearer {self._auth._access_token().get_secret_value()}"}
+            raw = request_json(
                 url, payload, method=method, headers=headers, timeout=30, retries=2, backoff=1
             )
-            code = response.get("code")
+            try:
+                response = _Envelope.model_validate(raw)
+            except ValidationError:
+                raise FeishuError("飞书选题库响应格式无效") from None
+            code = response.code
             if code == 0:
-                data = response.get("data")
-                if not isinstance(data, dict):
+                if response.data is None:
                     raise FeishuError("飞书选题库响应缺少数据")
-                return data
+                return response.data
+            if code == _TOKEN_EXPIRED and not refreshed:
+                self._auth._token = None
+                refreshed = True
+                continue
             if code in _RETRY_CODES and attempt < _MAX_ATTEMPTS - 1:
                 time.sleep(attempt + 1)
                 continue
-            raise FeishuError(
-                f"飞书选题库请求失败（code={code if isinstance(code, int) else '未知'}）"
-            )
+            raise FeishuError(f"飞书选题库请求失败（code={code}）")
         raise AssertionError("unreachable")  # pragma: no cover
 
     def list_topics(self) -> list[RemoteTopic]:
@@ -108,24 +135,28 @@ class FeishuTopicLibrary:
             if page_token is not None:
                 query["page_token"] = page_token
             data = self._call(f"{self._url}?{urlencode(query)}", method="GET")
-            items, has_more = data.get("items"), data.get("has_more")
-            if not isinstance(items, list) or not isinstance(has_more, bool):
-                raise FeishuError("飞书选题库分页响应不完整")
-            topics.extend(_record(item) for item in items)
-            if not has_more:
+            try:
+                page = _Page.model_validate(data)
+            except ValidationError:
+                raise FeishuError("飞书选题库分页响应不完整") from None
+            topics.extend(_record(item) for item in page.items)
+            if not page.has_more:
                 return topics
-            next_token = data.get("page_token")
+            next_token = page.page_token
             if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
                 raise FeishuError("飞书选题库分页游标无效")
             seen_tokens.add(next_token)
             page_token = next_token
 
-    def update_topic(self, record_id: str, topic_id: str, status: str) -> None:
-        remote_status = _STATUS_TO_REMOTE.get(status)
-        if remote_status is None or not record_id:
+    def update_topic(self, record_id: str, topic_id: str, status: str | None) -> None:
+        remote_status = _STATUS_TO_REMOTE.get(status) if status is not None else None
+        if (status is not None and remote_status is None) or not record_id:
             raise ValueError("飞书选题回写参数无效")
+        fields = {"记录 ID": topic_id}
+        if remote_status is not None:
+            fields["状态"] = remote_status
         self._call(
             f"{self._url}/{quote(record_id, safe='')}",
             method="PUT",
-            payload={"fields": {"记录 ID": topic_id, "状态": remote_status}},
+            payload={"fields": fields},
         )
