@@ -191,6 +191,36 @@ class SqliteState:
             row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
         return _topic(row) if row else None
 
+    def list_topics(self) -> list[Topic]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM topics ORDER BY rowid").fetchall()
+        return [_topic(row) for row in rows]
+
+    def update_pending_topic(
+        self,
+        topic_id: str,
+        expected_revision: int,
+        title: str,
+        priority: int,
+        source: str | None,
+    ) -> Topic | None:
+        """领取前接受飞书编辑；领取后或版本变化时不覆盖本地任务。"""
+        if not title.strip():
+            raise ValueError("选题标题不能为空")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            updated = conn.execute(
+                "UPDATE topics SET title = ?, priority = ?, source = ?, revision = revision + 1 "
+                "WHERE id = ? AND status = 'pending' AND revision = ?",
+                (title.strip(), priority, source, topic_id, expected_revision),
+            )
+            if updated.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
+            if row is None:
+                raise RuntimeError("选题更新失败")
+            return _topic(row)
+
     def get_task(self, task_id: str) -> Task | None:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
