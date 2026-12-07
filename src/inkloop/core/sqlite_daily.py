@@ -1,0 +1,170 @@
+"""SQLite 版每日写作流程：领取、写作自评、待审落库与跨日恢复。
+
+状态流转全部走 SqliteState 的事务条件更新；写作进度逐步落 writing_checkpoints，
+崩溃重跑只补未完成步骤。模型调用复用 article.write_and_refine，不重复实现。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from inkloop.core.article import write_and_refine
+from inkloop.core.daily import Busy, DailyResult, load_style_guide, workspace_lock
+from inkloop.core.sqlite_state import SqliteState, Task
+from inkloop.ports import Judge, Writer
+
+log = logging.getLogger(__name__)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _finished_result(store: SqliteState, task: Task, out_dir: Path) -> DailyResult:
+    """非写作态：补落本地稿件后按当前状态短路返回。"""
+    article_file = out_dir / "article.md"
+    version = store.latest_version(task.id)
+    if version is not None and not article_file.exists():
+        _atomic_write(article_file, version.article.to_text())
+    if task.status == "awaiting_review":
+        return DailyResult("awaiting_review", f"{task.day} 的稿件已生成，等待人工审稿", out_dir)
+    return DailyResult("already_done", f"{task.day} 的任务已推进到 {task.status}", out_dir)
+
+
+def _run_task(
+    store: SqliteState,
+    workspace: Path,
+    task: Task,
+    *,
+    writer: Writer,
+    judge: Judge,
+    max_rounds: int,
+    min_gain: float,
+    max_pending_review: int,
+) -> DailyResult:
+    out_dir = workspace / "out" / task.day
+    out_dir.mkdir(parents=True, exist_ok=True)
+    article_file = out_dir / "article.md"
+    if task.status != "writing":
+        return _finished_result(store, task, out_dir)
+    topic = store.get_topic(task.topic_id)
+    if topic is None:
+        return DailyResult("failed", "任务缺少对应选题", out_dir)
+    checkpoint = store.get_writing_checkpoint(task.id)
+    if not checkpoint:
+        pending = store.pending_review_count()
+        if pending >= max_pending_review:
+            return DailyResult("review_backlog", f"待审稿已有 {pending} 篇，暂停写作")
+    log.info("选题：%s（%s）", topic.title, task.day)
+    draft = write_and_refine(
+        writer,
+        judge,
+        topic.title,
+        load_style_guide(workspace / "style"),
+        max_rounds=max_rounds,
+        min_gain=min_gain,
+        checkpoint=checkpoint,
+        on_progress=lambda update: store.save_writing_checkpoint(task.id, update),
+    )
+    if not draft.reviewed:
+        if draft.rounds > 0:
+            _atomic_write(article_file, draft.article.to_text())
+            message = "自动稿未达到交付边界；可人工修订 article.md 后显式批准"
+        else:
+            message = "评审未完成，稿件进度已保存，下次重跑只补评审"
+        return DailyResult("failed", message, out_dir)
+    store.save_version(uuid4().hex, task.id, 1, draft.article)
+    updated = store.transition(task.id, task.revision, "awaiting_review")
+    if updated is None:
+        return DailyResult("failed", "任务状态已变化，请重跑", out_dir)
+    _atomic_write(article_file, draft.article.to_text())
+    log.info("待审稿：《%s》 均分 %.2f", draft.article.title, draft.score)
+    return DailyResult("awaiting_review", f"待人工审稿：《{draft.article.title}》", out_dir)
+
+
+def run_daily_sqlite(
+    workspace: Path,
+    *,
+    writer: Writer,
+    judge: Judge,
+    timezone: str = "Asia/Shanghai",
+    max_rounds: int = 2,
+    min_gain: float = 0.2,
+    max_pending_review: int = 3,
+    now: datetime | None = None,
+) -> DailyResult:
+    """每天写一篇：先恢复更早的未完成任务，再处理今日；单篇失败不阻断其他。"""
+    store = SqliteState(workspace)
+    store.initialize()
+    try:
+        with workspace_lock(workspace / "out" / ".daily.lock"):
+            today = (now or datetime.now(ZoneInfo(timezone))).strftime("%Y-%m-%d")
+            recovery_failures: list[DailyResult] = []
+            for older in store.unfinished_tasks():
+                if older.day >= today or older.status != "writing":
+                    continue
+                try:
+                    older_result = _run_task(
+                        store,
+                        workspace,
+                        older,
+                        writer=writer,
+                        judge=judge,
+                        max_rounds=max_rounds,
+                        min_gain=min_gain,
+                        max_pending_review=max_pending_review,
+                    )
+                except Exception as e:  # noqa: BLE001 - 逐篇隔离，失败不阻断今日任务
+                    # 只记异常类型，避免模型异常原文进入日志（与旧流程一致）
+                    log.error(  # noqa: TRY400 - 异常详情可能包含个人数据
+                        "恢复旧稿失败：%s（异常类型：%s）", older.day, type(e).__name__
+                    )
+                    older_result = DailyResult(
+                        "failed", f"恢复旧稿失败：{type(e).__name__}", workspace / "out" / older.day
+                    )
+                if older_result.status == "failed":
+                    recovery_failures.append(older_result)
+
+            task = store.get_task_by_day(today)
+            if task is None:
+                pending = store.pending_review_count()
+                if pending >= max_pending_review:
+                    result = DailyResult(
+                        "review_backlog", f"待审稿已有 {pending} 篇，暂停领取新选题"
+                    )
+                else:
+                    task = store.claim_next(today)
+                    if task is None:
+                        result = DailyResult("no_topic", "没有待写选题")
+                    else:
+                        result = _run_task(
+                            store,
+                            workspace,
+                            task,
+                            writer=writer,
+                            judge=judge,
+                            max_rounds=max_rounds,
+                            min_gain=min_gain,
+                            max_pending_review=max_pending_review,
+                        )
+            else:
+                result = _run_task(
+                    store,
+                    workspace,
+                    task,
+                    writer=writer,
+                    judge=judge,
+                    max_rounds=max_rounds,
+                    min_gain=min_gain,
+                    max_pending_review=max_pending_review,
+                )
+            result.recovery_failures = recovery_failures
+            return result
+    except Busy as e:
+        return DailyResult("busy", str(e))
