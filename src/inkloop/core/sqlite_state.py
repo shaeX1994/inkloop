@@ -809,6 +809,19 @@ class SqliteState:
             ).fetchone()
         return _review(row) if row else None
 
+    def approved_reviews_without_delivery(self) -> list[Review]:
+        """已批准但尚未创建投递的审稿记录；重试入口据此幂等补建。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT r.* FROM reviews r "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "JOIN tasks t ON t.id = v.task_id "
+                "WHERE r.decision = 'approved' AND t.status = 'approved' "
+                "AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.review_id = r.id) "
+                "ORDER BY t.day ASC"
+            ).fetchall()
+        return [_review(row) for row in rows]
+
     def retryable_deliveries(self) -> list[Delivery]:
         """已批准且可自动重试的投递（ready/uploaded）；待对账的不自动重发。
 

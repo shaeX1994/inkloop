@@ -234,8 +234,14 @@ def _retry_one(
 def retry_approved_deliveries(
     workspace: Path, publisher: Publisher | None, *, author: str = ""
 ) -> list[DailyResult]:
-    """按任务日期先后重试可自动重试的投递；单篇失败不阻断其他稿件。"""
+    """按任务日期先后重试可自动重试的投递；单篇失败不阻断其他稿件。
+
+    先幂等补建「已批准但缺投递」的记录（record_review 提交后、prepare_delivery 前
+    崩溃的情形），按原批准账号补建，不重复批准、不改动人工文件。
+    """
     store = SqliteState(workspace)
+    for review in store.approved_reviews_without_delivery():
+        store.prepare_delivery(uuid4().hex, review.id, review.account_id)
     return [
         _retry_one(workspace, delivery.id, publisher, author)
         for delivery in store.retryable_deliveries()

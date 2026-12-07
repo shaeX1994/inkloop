@@ -75,17 +75,12 @@ def approve_review_sqlite(
             task = updated
 
         if existing_delivery is not None:
-            if (
-                existing_delivery.status != "ready"
-                or existing_delivery.thumb_media_id
-                or existing_delivery.draft_media_id
-            ):
-                raise ValueError("封面或草稿已提交，不能原地替换审定稿")
             if existing_delivery.account_id != account_id:
                 raise ValueError("目标公众号账号已变化，须对新账号重新人工批准")
             if _payload(version.article) != _payload(article):
+                # 内容不同：远端写入已开始则禁止替换；尚未写入也需走重新批准流程
                 raise ValueError("已有批准记录，不能原地替换审定稿")
-            _save_approved_article(workspace, day, article)
+            # 同账号同内容：幂等返回已有投递，不重复发送（无论 ready/待对账/已存草稿）
             return existing_delivery.id, task.day
 
         if task.status not in ("awaiting_review", "revising", "writing"):
@@ -94,7 +89,13 @@ def approve_review_sqlite(
         version = store.latest_version(task.id)
         if version is None:
             raise ValueError("送审后缺少稿件版本，请重跑")
-        review = store.record_review(uuid4().hex, version.id, "approved", account_id)
+        review = store.record_review(
+            uuid4().hex,
+            version.id,
+            "approved",
+            account_id,
+            expected_article_json=_payload(version.article),
+        )
         # 先写 canonical 再建投递：只要投递存在，本地文件就与批准版本一致
         _save_approved_article(workspace, day, article)
         prepared = store.prepare_delivery(uuid4().hex, review.id, account_id)
@@ -118,7 +119,12 @@ def _ensure_awaiting(
             return task
         # record_review 在同一事务把任务推进到 revising，重读拿到新修订号
         store.record_review(
-            uuid4().hex, version.id, "rejected", account_id, feedback="人工修订后重新送审"
+            uuid4().hex,
+            version.id,
+            "rejected",
+            account_id,
+            feedback="人工修订后重新送审",
+            expected_article_json=_payload(version.article),
         )
         refreshed = store.get_task(task.id)
         if refreshed is None or refreshed.status != "revising":

@@ -107,13 +107,17 @@ def test_no_replacement_after_remote_submission(tmp_path: Path) -> None:
     )
     pending = store.begin_upload(delivery_id, 0, "up-a")
     assert pending is not None
+    # 内容不同：远端写入已开始，禁止替换
     with pytest.raises(ValueError, match="不能原地替换"):
         approve_review_sqlite(
             tmp_path / "workspace", "2026-12-05", _article("另一个标题"), "wx-account"
         )
-    # 即使内容相同，远端写入已开始也不允许再走批准入口
-    with pytest.raises(ValueError, match="不能原地替换"):
-        approve_review_sqlite(tmp_path / "workspace", "2026-12-05", _article(), "wx-account")
+    # 同账号同内容：幂等返回已有投递，不重复发送
+    again_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    assert again_id == delivery_id
+    assert store.get_delivery(delivery_id).status == "upload_pending"  # type: ignore[union-attr]
 
 
 def test_ready_delivery_rejects_different_content(tmp_path: Path) -> None:
@@ -207,3 +211,59 @@ def test_approval_writes_canonical_article(tmp_path: Path) -> None:
     article_file = tmp_path / "workspace" / "out" / "2026-12-05" / "article.md"
     assert article_file.is_file()
     assert "人工定稿标题" in article_file.read_text(encoding="utf-8")
+
+
+def test_migrated_version_can_be_approved(tmp_path: Path) -> None:
+    """迁移版本（legacy_rows 标记）原样提交可批准，不因缺内容比较条件失败。"""
+    import sqlite3
+
+    store = _awaiting(tmp_path)
+    task = store.get_task_by_day("2026-12-05")
+    assert task is not None
+    version = store.latest_version(task.id)
+    assert version is not None
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("INSERT INTO legacy_rows(kind, row_id) VALUES ('version', ?)", (version.id,))
+    delivery_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", version.article, "wx-account"
+    )
+    assert store.get_delivery(delivery_id) is not None
+
+
+def test_repeat_approval_after_drafted_is_idempotent(tmp_path: Path) -> None:
+    """草稿已存入后同账号同内容重复批准幂等返回，不报错不重发。"""
+    store = _awaiting(tmp_path)
+    delivery_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    up = store.begin_upload(delivery_id, 0, "up-a")
+    assert up is not None
+    uploaded = store.resolve_upload(delivery_id, "up-a", "thumb")
+    dr = store.begin_draft(delivery_id, uploaded.revision, "dr-a")
+    assert dr is not None
+    store.resolve_draft(delivery_id, "dr-a", "draft")
+    again_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    assert again_id == delivery_id
+    assert store.get_delivery(delivery_id).status == "drafted"  # type: ignore[union-attr]
+
+
+def test_retry_rebuilds_missing_delivery(tmp_path: Path) -> None:
+    """已批准但缺投递时，重试入口按原账号幂等补建。"""
+    import sqlite3
+
+    from inkloop.core.sqlite_publish import retry_approved_deliveries
+
+    store = _awaiting(tmp_path)
+    delivery_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DELETE FROM deliveries WHERE id = ?", (delivery_id,))
+    results = retry_approved_deliveries(tmp_path / "workspace", None)
+    rebuilt = store.delivery_for_task(store.get_task_by_day("2026-12-05").id)  # type: ignore[union-attr]
+    assert rebuilt is not None
+    assert rebuilt.account_id == "wx-account"
+    assert rebuilt.status == "ready"
+    assert len(results) == 1

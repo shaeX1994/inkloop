@@ -12,6 +12,7 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from PIL import ImageFont
@@ -396,7 +397,11 @@ def _delivery_for_day(day: str) -> str:
         raise ValueError("该日期没有任务")
     delivery = store.delivery_for_task(task.id)
     if delivery is None:
-        raise ValueError("该日期没有已批准的投递")
+        # 已批准但缺投递（崩溃恢复）：按原批准账号幂等补建
+        approved = store.approved_review_for_task(task.id)
+        if approved is None:
+            raise ValueError("该日期没有已批准的投递")
+        delivery = store.prepare_delivery(uuid4().hex, approved.id, approved.account_id)
     return delivery.id
 
 
