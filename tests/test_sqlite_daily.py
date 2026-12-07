@@ -1,5 +1,6 @@
 """SQLite 每日写作：领取、待审落库、断点恢复、积压与逐篇隔离。"""
 
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -307,3 +308,39 @@ def test_daily_resumes_imported_legacy_checkpoint(tmp_path: Path) -> None:
     result = _run(tmp_path / "workspace", writer=writer)
     assert result.status == "awaiting_review"
     assert writer.calls == 0  # 接续旧候选稿，只补评审，不重新生成
+
+
+def test_finished_recovery_updates_unedited_auto_article(tmp_path: Path) -> None:
+    """结束态恢复（awaiting_review）也按标记更新未被人工修改的旧自动稿。"""
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    first = _run(tmp_path / "workspace")
+    assert first.status == "awaiting_review"
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-02"
+    article_file = out_dir / "article.md"
+    # 模拟旧失败运行留下的自动稿 A 与标记，数据库已是更好的 B
+    from inkloop.core.article import Article
+
+    article_a = Article("A稿标题", "封面", "摘要", "正文")
+    article_file.write_text(article_a.to_text(), encoding="utf-8")
+    (out_dir / ".article.auto").write_text(article_a.to_text(), encoding="utf-8")
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    # 数据库保存 B（模拟崩溃前已 save_version 但导出前退出）
+    import sqlite3
+
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE article_versions SET article_json = ? WHERE task_id = ?",
+            (
+                json.dumps(
+                    Article("B稿标题", "封面", "摘要", "正文").to_dict(),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                task.id,
+            ),
+        )
+    again = _run(tmp_path / "workspace", writer=FakeWriter())
+    assert again.status == "awaiting_review"
+    assert "B稿标题" in article_file.read_text(encoding="utf-8")
