@@ -132,3 +132,30 @@ def test_review_commands_report_busy_without_traceback(
     output = capsys.readouterr().err
     assert "另一个任务正在运行" in output
     assert "Traceback" not in output
+
+
+def test_delivery_status_reports_attempt_id_from_sqlite(
+    workspace_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from inkloop.core.article import Article
+    from inkloop.core.sqlite_state import SqliteState
+
+    store = SqliteState(workspace_dir)
+    store.initialize()
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-03")
+    assert task is not None
+    store.save_version("v1", task.id, 1, Article("标题", "封面", "摘要", "正文"))
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+    store.record_review("r1", "v1", "approved", "wx1")
+    delivery = store.prepare_delivery("d1", "r1", "wx1")
+    assert store.begin_upload(delivery.id, delivery.revision, "attempt-xyz") is not None
+
+    assert cli.main(["delivery-status", "2026-12-03"]) == 0
+    out = capsys.readouterr().out
+    assert "upload_pending" in out
+    assert "attempt-xyz" in out
+
+
+def test_delivery_status_no_task(workspace_dir: Path) -> None:
+    assert cli.main(["delivery-status", "2026-12-03"]) == 1

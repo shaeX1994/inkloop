@@ -171,6 +171,13 @@ def publish_delivery(
     )
     if local_error is None and publisher is None:
         local_error = "未配置公众号密钥，文章和封面已存在本地"
+    if (
+        local_error is None
+        and publisher is not None
+        and publisher.account_id != delivery.account_id
+    ):
+        # 账号变化不得把旧批准稿发到新账号：须对新账号重新人工批准
+        local_error = "目标公众号账号与批准绑定不一致，须重新人工批准"
     if local_error is not None or publisher is None:
         return DailyResult("failed", local_error or "本地准备失败", out_dir)
     return _send_and_classify(

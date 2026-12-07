@@ -601,6 +601,30 @@ def _resolve_pending(args: argparse.Namespace, *, upload: bool) -> int:
     return 0
 
 
+def cmd_delivery_status(args: argparse.Namespace) -> int:
+    """输出某日投递的当前状态与待对账尝试 ID（SQLite 为唯一来源）。"""
+    try:
+        store = SqliteState(workspace_path())
+        store.initialize()
+        task = store.get_task_by_day(args.day)
+        if task is None:
+            _out(f"{args.day} 没有任务")
+            return 1
+        delivery = store.delivery_for_task(task.id)
+        if delivery is None:
+            _out(f"{args.day} 没有投递记录")
+            return 1
+    except (OSError, ValueError) as e:
+        log.error("查询投递状态失败：%s", e)  # noqa: TRY400 - 输入错误只需可读提示
+        return 1
+    _out(f"{args.day} 投递状态：{delivery.status}")
+    if delivery.upload_attempt_id:
+        _out(f"待核对封面上传尝试 ID：{delivery.upload_attempt_id}")
+    if delivery.draft_attempt_id:
+        _out(f"待核对草稿提交尝试 ID：{delivery.draft_attempt_id}")
+    return 0
+
+
 def cmd_upload_resolve(args: argparse.Namespace) -> int:
     return _resolve_pending(args, upload=True)
 
@@ -633,6 +657,9 @@ def main(argv: list[str] | None = None) -> int:
     retry = sub.add_parser("draft-retry", help="重试存入已批准的稿件")
     retry.add_argument("day", help="稿件日期，YYYY-MM-DD")
     retry.set_defaults(func=cmd_draft_retry)
+    status = sub.add_parser("delivery-status", help="查询某日投递状态与待对账尝试 ID")
+    status.add_argument("day", help="稿件日期，YYYY-MM-DD")
+    status.set_defaults(func=cmd_delivery_status)
     for name, func in (
         ("upload-resolve", cmd_upload_resolve),
         ("draft-resolve", cmd_draft_resolve),

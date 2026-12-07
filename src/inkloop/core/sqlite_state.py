@@ -754,6 +754,18 @@ class SqliteState:
             ).fetchone()
         return _delivery(row) if row else None
 
+    def approved_review_for_task(self, task_id: str) -> Review | None:
+        """任务最新稿件版本上的已批准审稿记录；用于崩溃后补建投递。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT r.* FROM reviews r "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "WHERE v.task_id = ? AND r.decision = 'approved' "
+                "ORDER BY v.number DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return _review(row) if row else None
+
     def retryable_deliveries(self) -> list[Delivery]:
         """已批准且可自动重试的投递（ready/uploaded）；待对账的不自动重发。
 

@@ -127,3 +127,66 @@ def test_ready_delivery_rejects_different_content(tmp_path: Path) -> None:
     latest = store.latest_version(task.id)
     assert latest is not None
     assert latest.number == 1
+
+
+def test_account_change_requires_renewed_approval(tmp_path: Path) -> None:
+    """批准后账号变化：不得改用新账号，须重新人工批准。"""
+    store = _awaiting(tmp_path)
+    approve_review_sqlite(tmp_path / "workspace", "2026-12-05", _article(), "wx-old")
+    with pytest.raises(ValueError, match="账号已变化"):
+        approve_review_sqlite(tmp_path / "workspace", "2026-12-05", _article(), "wx-new")
+    delivery = store.delivery_for_task(store.get_task_by_day("2026-12-05").id)  # type: ignore[union-attr]
+    assert delivery is not None
+    assert delivery.account_id == "wx-old"
+
+
+def test_crash_after_approval_resumes_delivery(tmp_path: Path) -> None:
+    """批准已提交但投递未建时，重跑按原账号补建投递，不重复批准。"""
+    import sqlite3
+
+    store = _awaiting(tmp_path)
+    delivery_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    # 模拟崩溃：删除投递，保留已批准记录与 approved 任务
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DELETE FROM deliveries WHERE id = ?", (delivery_id,))
+    assert store.delivery_for_task(store.get_task_by_day("2026-12-05").id) is None  # type: ignore[union-attr]
+    resumed_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    resumed = store.get_delivery(resumed_id)
+    assert resumed is not None
+    assert resumed.status == "ready"
+    assert resumed.account_id == "wx-account"
+
+
+def test_revising_same_content_can_be_approved(tmp_path: Path) -> None:
+    """revising 任务提交与当前版本相同的内容时，先回到待审再批准。"""
+    store = _awaiting(tmp_path)
+    task = store.get_task_by_day("2026-12-05")
+    assert task is not None
+    version = store.latest_version(task.id)
+    assert version is not None
+    store.record_review("reject", version.id, "rejected", "wx-account", feedback="改")
+    revising = store.get_task_by_day("2026-12-05")
+    assert revising is not None
+    assert revising.status == "revising"
+    delivery_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", version.article, "wx-account"
+    )
+    after = store.get_task_by_day("2026-12-05")
+    assert after is not None
+    assert after.status == "approved"
+    assert store.get_delivery(delivery_id) is not None
+
+
+def test_approval_writes_canonical_article(tmp_path: Path) -> None:
+    """批准把审定稿写入 canonical article.md，本地与批准内容一致。"""
+    _awaiting(tmp_path)
+    approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article("人工定稿标题"), "wx-account"
+    )
+    article_file = tmp_path / "workspace" / "out" / "2026-12-05" / "article.md"
+    assert article_file.is_file()
+    assert "人工定稿标题" in article_file.read_text(encoding="utf-8")

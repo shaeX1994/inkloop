@@ -1,7 +1,8 @@
 """SQLite 人工审稿批准：保存审定稿新版本、绑定账号记录批准、准备投递。
 
 批准永远由人显式发起；模型得分不能代替批准。已上传封面或已提交草稿后
-不能原地替换审定稿，避免本地稿件与远端草稿不一致。
+不能原地替换审定稿，避免本地稿件与远端草稿不一致。批准与投递准备可从中断恢复：
+已批准但缺投递时按原批准账号补建，不重复记录批准。
 """
 
 from __future__ import annotations
@@ -12,7 +13,24 @@ from uuid import uuid4
 
 from inkloop.core.article import Article, checked_article
 from inkloop.core.daily import workspace_lock
-from inkloop.core.sqlite_state import SqliteState
+from inkloop.core.sqlite_state import ArticleVersion, SqliteState, Task
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _payload(article: Article) -> str:
+    return json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True)
+
+
+def _save_approved_article(workspace: Path, day: str, article: Article) -> None:
+    """把审定稿写入工作区 canonical article.md，保持本地与批准内容一致。"""
+    out_dir = workspace / "out" / day
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write(out_dir / "article.md", article.to_text())
 
 
 def approve_review_sqlite(
@@ -25,59 +43,84 @@ def approve_review_sqlite(
         task = store.get_task_by_day(day)
         if task is None:
             raise ValueError("该日期没有任务")
+
+        # 崩溃恢复：已批准但投递未建（record_review 提交后、prepare_delivery 前退出）。
+        # 按原批准账号补建投递；账号变化须重新人工批准，不能改用新账号。
+        approved = store.approved_review_for_task(task.id)
+        existing_delivery = store.delivery_for_task(task.id)
+        if approved is not None and existing_delivery is None:
+            if approved.account_id != account_id:
+                raise ValueError("目标公众号账号已变化，须对新账号重新人工批准")
+            prepared = store.prepare_delivery(uuid4().hex, approved.id, approved.account_id)
+            version = store.get_version(approved.version_id)
+            if version is not None:
+                _save_approved_article(workspace, day, version.article)
+            return prepared.id, task.day
+
         version = store.latest_version(task.id)
         if version is None:
             if task.status != "writing":
                 raise ValueError("该日期没有待审稿件")
-            # 自动稿未达标时任务停在 writing：人工修订稿是显式兜底，
-            # 先送审再批准，全程仍由人发起
+            # 自动稿未达标时任务停在 writing：人工修订稿是显式兜底，先送审再批准
             version = store.save_version(uuid4().hex, task.id, 1, article)
             updated = store.transition(task.id, task.revision, "awaiting_review")
             if updated is None:
                 raise ValueError("任务状态已变化，请重跑")
             task = updated
-        delivery = store.delivery_for_task(task.id)
-        if delivery is not None:
-            if delivery.status != "ready" or delivery.thumb_media_id or delivery.draft_media_id:
-                raise ValueError("封面或草稿已提交，不能原地替换审定稿")
-            approved_payload = json.dumps(
-                version.article.to_dict(), ensure_ascii=False, sort_keys=True
-            )
-            if approved_payload != json.dumps(
-                article.to_dict(), ensure_ascii=False, sort_keys=True
+
+        if existing_delivery is not None:
+            if (
+                existing_delivery.status != "ready"
+                or existing_delivery.thumb_media_id
+                or existing_delivery.draft_media_id
             ):
+                raise ValueError("封面或草稿已提交，不能原地替换审定稿")
+            if existing_delivery.account_id != account_id:
+                raise ValueError("目标公众号账号已变化，须对新账号重新人工批准")
+            if _payload(version.article) != _payload(article):
                 raise ValueError("已有批准记录，不能原地替换审定稿")
-            return delivery.id, task.day
+            _save_approved_article(workspace, day, article)
+            return existing_delivery.id, task.day
+
         if task.status not in ("awaiting_review", "revising", "writing"):
             raise ValueError("任务当前不等待人工审稿")
-        payload = json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True)
-        current_payload = json.dumps(version.article.to_dict(), ensure_ascii=False, sort_keys=True)
-        if payload == current_payload:
-            approved_version = version
-        else:
-            if task.status == "awaiting_review":
-                # record_review 在同一事务把任务推进到 revising，重读拿到新修订号
-                store.record_review(
-                    uuid4().hex,
-                    version.id,
-                    "rejected",
-                    account_id,
-                    feedback="人工修订后重新送审",
-                )
-                refreshed = store.get_task(task.id)
-                if refreshed is None or refreshed.status != "revising":
-                    raise ValueError("任务状态已变化，请重跑")
-                task = refreshed
-            elif task.status == "writing":
-                updated = store.transition(task.id, task.revision, "awaiting_review")
-                if updated is None:
-                    raise ValueError("任务状态已变化，请重跑")
-                task = updated
-            approved_version = store.save_version(uuid4().hex, task.id, version.number + 1, article)
-            updated = store.transition(task.id, task.revision, "awaiting_review")
-            if updated is None:
-                raise ValueError("任务状态已变化，请重跑")
-            task = updated
-        review = store.record_review(uuid4().hex, approved_version.id, "approved", account_id)
+        task = _ensure_awaiting(store, task, version, article, account_id)
+        version = store.latest_version(task.id)
+        if version is None:
+            raise ValueError("送审后缺少稿件版本，请重跑")
+        review = store.record_review(uuid4().hex, version.id, "approved", account_id)
         prepared = store.prepare_delivery(uuid4().hex, review.id, account_id)
+        _save_approved_article(workspace, day, article)
         return prepared.id, task.day
+
+
+def _ensure_awaiting(
+    store: SqliteState,
+    task: Task,
+    version: ArticleVersion,
+    article: Article,
+    account_id: str,
+) -> Task:
+    """把任务推进到 awaiting_review 并保存审定稿版本。
+
+    awaiting_review 且内容未变时复用最新版；revising 的最新版已被退回，
+    必须保存新版本（即使内容相同）才能重新送审，不能复用已审定版本。
+    """
+    if task.status == "awaiting_review":
+        if _payload(article) == _payload(version.article):
+            return task
+        # record_review 在同一事务把任务推进到 revising，重读拿到新修订号
+        store.record_review(
+            uuid4().hex, version.id, "rejected", account_id, feedback="人工修订后重新送审"
+        )
+        refreshed = store.get_task(task.id)
+        if refreshed is None or refreshed.status != "revising":
+            raise ValueError("任务状态已变化，请重跑")
+        task = refreshed
+    # revising（含内容相同）与 writing 有版本：保存新版本再送审。
+    # writing/revising 都允许 save_version；保存后任务仍在原状态，再流转 awaiting_review。
+    store.save_version(uuid4().hex, task.id, version.number + 1, article)
+    updated = store.transition(task.id, task.revision, "awaiting_review")
+    if updated is None:
+        raise ValueError("任务状态已变化，请重跑")
+    return updated

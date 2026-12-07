@@ -66,6 +66,10 @@ class WeChatClient:
         )
         self._token: SecretStr | None = None
 
+    @property
+    def account_id(self) -> str:
+        return self._app_id
+
     def token(self) -> str:
         if self._token is None:
             # stable_token：比旧的 /token 更稳，不会因重复获取让旧 token 失效

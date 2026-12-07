@@ -37,6 +37,8 @@ def _approved(tmp_path: Path) -> tuple[LockedDelivery, SqliteState, str]:
 
 
 class _Publisher:
+    account_id = "account"
+
     def __init__(self) -> None:
         self.upload_calls = 0
         self.draft_calls = 0

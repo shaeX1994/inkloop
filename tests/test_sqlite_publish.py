@@ -19,6 +19,8 @@ from inkloop.ports import DefiniteWriteFailure
 
 
 class _Publisher:
+    account_id = "account"
+
     def __init__(self) -> None:
         self.upload_calls = 0
         self.draft_calls = 0
@@ -304,6 +306,19 @@ def test_retry_isolates_failures_and_orders_by_day(
     results = retry_approved_deliveries(tmp_path / "workspace", FirstFails())
     assert [r.status for r in results] == ["failed", "done"]
     assert len(calls) == 2
+
+
+def test_publish_rejects_mismatched_account(tmp_path: Path) -> None:
+    """发布器账号与批准绑定不一致时拒绝，不把旧批准稿发到新账号。"""
+    store, delivery_id = _approved(tmp_path)
+
+    class OtherAccount(_Publisher):
+        account_id = "other-account"
+
+    result = publish_delivery(tmp_path / "workspace", delivery_id, OtherAccount())
+    assert result.status == "failed"
+    assert "账号" in result.message
+    assert store.get_delivery(delivery_id).status == "ready"  # type: ignore[union-attr]
 
 
 def test_missing_delivery_and_resolution_validation(tmp_path: Path) -> None:

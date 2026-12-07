@@ -55,6 +55,9 @@ def test_daily_wires_clients_and_maps_status(monkeypatch: pytest.MonkeyPatch) ->
     assert seen["max_rounds"] == 2  # 每日任务封顶 2 轮自评改写
     assert seen["max_pending_review"] == 3
     assert "publisher" not in seen  # 模型自评后必须等待人工审稿
+    # 写作与评审客户端都必须传入，漏传会让每日任务失败
+    assert isinstance(seen["writer"], cli.GeminiWriter)
+    assert isinstance(seen["judge"], cli.OpenAIJudge)
 
 
 @pytest.mark.parametrize(
