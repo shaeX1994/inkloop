@@ -9,10 +9,10 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, cast
 from uuid import uuid4
 
-from inkloop.core.article import Article, checked_article
+from inkloop.core.article import Article, Checkpoint, checked_article
 
 TaskStatus = Literal["writing", "awaiting_review", "revising", "approved", "drafted", "discarded"]
 Status = Literal["pending"] | TaskStatus
@@ -712,7 +712,7 @@ class SqliteState:
             row = conn.execute("SELECT * FROM tasks WHERE day = ?", (day,)).fetchone()
         return _task(row) if row else None
 
-    def get_writing_checkpoint(self, task_id: str) -> dict[str, Any]:
+    def get_writing_checkpoint(self, task_id: str) -> Checkpoint:
         """运行期写作检查点；与迁移导入的 legacy_checkpoints 分开存放。"""
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -721,9 +721,9 @@ class SqliteState:
         data = json.loads(row["state_json"]) if row else {}
         if not isinstance(data, dict):
             raise ValueError("写作检查点必须是 JSON 对象")  # noqa: TRY004 - 无效数据统一报告
-        return data
+        return cast(Checkpoint, data)
 
-    def save_writing_checkpoint(self, task_id: str, update: dict[str, Any]) -> None:
+    def save_writing_checkpoint(self, task_id: str, update: Checkpoint) -> None:
         """合并保存写作进度；每一步生成/评审都落库，崩溃重跑只补未完成步骤。"""
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -740,7 +740,7 @@ class SqliteState:
                 (task_id, json.dumps(data, ensure_ascii=False, sort_keys=True)),
             )
 
-    def legacy_checkpoint_for_day(self, day: str) -> dict[str, Any]:
+    def legacy_checkpoint_for_day(self, day: str) -> Checkpoint:
         """迁移导入的旧写作检查点；运行入口首次恢复时接续，避免重新生成初稿。"""
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -749,7 +749,7 @@ class SqliteState:
         data = json.loads(row["state_json"]) if row else {}
         if not isinstance(data, dict):
             raise ValueError("旧检查点必须是 JSON 对象")  # noqa: TRY004 - 无效数据统一报告
-        return data
+        return cast(Checkpoint, data)
 
     def pending_review_count(self) -> int:
         """待人工审稿的任务数；用于积压上限判断。"""
