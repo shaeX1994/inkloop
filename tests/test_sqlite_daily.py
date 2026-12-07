@@ -117,14 +117,30 @@ def test_rerun_reuses_saved_first_version_after_crash(tmp_path: Path) -> None:
 
 def test_rerun_does_not_overwrite_human_edited_article(tmp_path: Path) -> None:
     """自动稿未达标后人工修订了 article.md，重跑不得覆盖。"""
+
+    class MustFixThenFailJudge(FakeJudge):
+        """首轮评审成功但带 must_fix（未达标、不终止），次轮起异常 → 未定稿且 rounds>0。"""
+
+        def __init__(self) -> None:
+            super().__init__([5])
+
+        def judge(self, system: str, user: str) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls > 1:
+                raise LLMError("评审服务不可用")
+            fb = _fb(5)
+            fb["must_fix"] = ["必须改开头"]
+            return fb
+
     store = _store(tmp_path)
     store.create_topic("t1", "选题")
-    failed = _run(tmp_path / "workspace", judge=FakeJudge([2]))
+    failed = _run(tmp_path / "workspace", judge=MustFixThenFailJudge())
     assert failed.status == "failed"
     article_file = tmp_path / "workspace" / "out" / "2026-12-02" / "article.md"
     assert article_file.is_file()
     article_file.write_text("【标题】人工修订稿\n【正文】\n人工内容", encoding="utf-8")
-    again = _run(tmp_path / "workspace", judge=FakeJudge([2]))
+    # 恢复时已有 best，首次评审即失败 → 仍未定稿；article.md 已存在不得被覆盖
+    again = _run(tmp_path / "workspace", judge=FakeJudge([5], fail_first=1))
     assert again.status == "failed"
     assert article_file.read_text(encoding="utf-8") == "【标题】人工修订稿\n【正文】\n人工内容"
     task = store.get_task_by_day("2026-12-02")
