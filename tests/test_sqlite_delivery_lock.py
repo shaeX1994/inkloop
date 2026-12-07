@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import get_context
@@ -13,7 +14,7 @@ from typing import Any
 import pytest
 
 from inkloop.core.article import Article
-from inkloop.core.daily import Busy, workspace_lock
+from inkloop.core.daily import Busy, publish_approved, workspace_lock
 from inkloop.core.sqlite_delivery import LockedDelivery
 from inkloop.core.sqlite_state import SqliteState
 from inkloop.ports import DefiniteWriteFailure
@@ -73,6 +74,11 @@ class _SlowPublisher(_Publisher):
         self.entered = entered
         self.release = release
 
+    def upload_image(self, path: Path) -> str:
+        self.entered.set()
+        assert self.release.wait(10)
+        return super().upload_image(path)
+
     def upload_image_bytes(self, filename: str, content: bytes) -> str:
         self.entered.set()
         assert self.release.wait(10)
@@ -101,6 +107,19 @@ def _send_upload_in_process(
         Path(outcome).write_text("busy", encoding="utf-8")
     else:
         Path(outcome).write_text("sent", encoding="utf-8")
+
+
+def _legacy_publish_in_process(
+    workspace: str,
+    day: str,
+    *,
+    entered: ProcessEvent,
+    release: ProcessEvent,
+    outcome: str,
+) -> None:
+    """在独立进程运行旧 JSON 流程的真实发送代码（publish_approved）。"""
+    result = publish_approved(Path(workspace), day, _SlowPublisher(entered, release), author="作者")
+    Path(outcome).write_text(result.status, encoding="utf-8")
 
 
 def test_send_and_retry_use_one_attempt_without_duplicate_remote_write(tmp_path: Path) -> None:
@@ -366,30 +385,104 @@ def test_second_process_cannot_start_new_attempt_while_sender_is_paused(tmp_path
     assert uploaded.thumb_media_id == "thumb"
 
 
-def test_paused_legacy_sender_blocks_new_attempt_in_another_process(tmp_path: Path) -> None:
-    """旧发送者（JSON 流程同款锁）暂停未退出时，新进程不得开始新尝试造成双写。"""
+def test_paused_legacy_sender_blocks_sqlite_attempt_in_process(tmp_path: Path) -> None:
+    """旧流程发送者暂停在封面上传中时，同进程的 SQLite 尝试与对账被拒绝。"""
     locked, store, delivery_id = _approved(tmp_path)
-    assert store.begin_upload(delivery_id, 0, "upload-a") is not None
+    workspace = store.path.parent
+    day = "2026-12-06"
+    legacy_dir = workspace / "out" / day
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (workspace / "topics.md").write_text(f"- [ ] 旧选题 <!-- inkloop:{day} -->\n", encoding="utf-8")
+    article = Article("旧稿标题", "封面", "摘要", "正文")
+    (legacy_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "topic": "旧选题",
+                "review_approved": True,
+                "approved_article": article.to_dict(),
+                "cover_phrase": article.cover_phrase,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (legacy_dir / "cover.jpg").write_bytes((tmp_path / "cover.jpg").read_bytes())
+    entered, release = Event(), Event()
+
+    class PausedLegacyPublisher(_Publisher):
+        def upload_image(self, path: Path) -> str:
+            entered.set()
+            assert release.wait(5)
+            return super().upload_image(path)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            publish_approved, workspace, day, PausedLegacyPublisher(), author="作者"
+        )
+        try:
+            assert entered.wait(5)
+            with pytest.raises(Busy):
+                locked.upload_cover(
+                    delivery_id, 0, "upload-b", tmp_path / "cover.jpg", _Publisher()
+                )
+            with pytest.raises(Busy):
+                locked.reconcile_upload(delivery_id, "upload-b", None, confirmed_absent=True)
+        finally:
+            release.set()
+        assert future.result(timeout=5).status == "done"
+    legacy_state = json.loads((legacy_dir / "state.json").read_text(encoding="utf-8"))
+    assert legacy_state["draft_media_id"] == "draft"
+
+
+def test_paused_legacy_sender_blocks_new_attempt_in_another_process(tmp_path: Path) -> None:
+    """真实旧流程发送者暂停在远端写入中时，新进程的 SQLite 尝试必须被拒绝。
+
+    子进程运行 publish_approved 的完整发送代码（不是模拟持锁），
+    证明旧 JSON 流程与 SQLite 边界共用同一把跨进程锁。
+    """
+    locked, store, delivery_id = _approved(tmp_path)
+    workspace = store.path.parent
+    day = "2026-12-06"
+    legacy_dir = workspace / "out" / day
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (workspace / "topics.md").write_text(f"- [ ] 旧选题 <!-- inkloop:{day} -->\n", encoding="utf-8")
+    article = Article("旧稿标题", "封面", "摘要", "正文")
+    (legacy_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "topic": "旧选题",
+                "review_approved": True,
+                "approved_article": article.to_dict(),
+                "cover_phrase": article.cover_phrase,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (legacy_dir / "cover.jpg").write_bytes((tmp_path / "cover.jpg").read_bytes())
     context = get_context("spawn")
     entered, release = context.Event(), context.Event()
-    worker = context.Process(target=_hold_lock, args=(str(locked.lock_path), entered, release))
+    outcome = tmp_path / "legacy-outcome.txt"
+    worker = context.Process(
+        target=_legacy_publish_in_process,
+        args=(str(workspace), day),
+        kwargs={"entered": entered, "release": release, "outcome": str(outcome)},
+    )
     worker.start()
     try:
         assert entered.wait(10)
-        outcome = tmp_path / "outcome.txt"
-        sender = context.Process(
-            target=_send_upload_in_process,
-            args=(str(store.path.parent), delivery_id, "upload-b"),
-            kwargs={"entered": entered, "release": release, "outcome": str(outcome)},
-        )
-        sender.start()
-        sender.join(10)
-        assert sender.exitcode == 0
-        assert outcome.read_text(encoding="utf-8") == "busy"
-        pending = store.get_delivery(delivery_id)
-        assert pending is not None
-        assert pending.upload_attempt_id == "upload-a"
+        with pytest.raises(Busy):
+            locked.upload_cover(delivery_id, 0, "upload-b", tmp_path / "cover.jpg", _Publisher())
+        with pytest.raises(Busy):
+            locked.reconcile_upload(delivery_id, "upload-b", None, confirmed_absent=True)
+        ready = store.get_delivery(delivery_id)
+        assert ready is not None
+        assert ready.status == "ready"
     finally:
         release.set()
         worker.join(10)
     assert worker.exitcode == 0
+    assert outcome.read_text(encoding="utf-8") == "done"
+    legacy_state = json.loads((legacy_dir / "state.json").read_text(encoding="utf-8"))
+    assert legacy_state["draft_media_id"] == "draft"
+    assert legacy_state["thumb_media_id"] == "thumb"
