@@ -69,7 +69,15 @@ def test_review_backlog_alert_is_deduplicated(
             return "om_test"
 
     monkeypatch.setattr(cli, "workspace_path", lambda: tmp_path)
-    monkeypatch.setattr(cli, "pending_review_count", lambda _ws: 3)
+
+    class FakeStore:
+        def __init__(self, _ws: Path) -> None:
+            pass
+
+        def pending_review_count(self) -> int:
+            return 3
+
+    monkeypatch.setattr(cli, "SqliteState", FakeStore)
     monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
     cli._alert_review_backlog(settings, secrets)
     cli._alert_review_backlog(settings, secrets)
@@ -383,10 +391,11 @@ def test_store_approved_generic_exception_alerts(
     monkeypatch.setattr(cli, "load_secrets", lambda: secrets)
     monkeypatch.setattr(cli, "_wechat_client", lambda *_args, **_kwargs: object())
     monkeypatch.setattr(cli, "_alert_unattended_failure", fake_alert)
+    monkeypatch.setattr(cli, "_delivery_for_day", lambda day: f"delivery-{day}")
 
     def boom(*_args: Any, **_kwargs: Any) -> DailyResult:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(cli, "publish_approved", boom)
+    monkeypatch.setattr(cli, "publish_delivery", boom)
     assert cli._store_approved("2025-01-01") == 1
     assert calls == [("publish", "exception", "2025-01-01")]

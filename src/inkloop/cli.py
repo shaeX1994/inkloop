@@ -31,20 +31,18 @@ from inkloop.config import (
 )
 from inkloop.core.article import ArticleError, parse_article
 from inkloop.core.cover import find_songti
-from inkloop.core.daily import (
-    Busy,
-    DailyResult,
-    approve_review,
-    next_topic,
-    pending_review_count,
-    publish_approved,
-    resolve_draft,
-    resolve_upload,
-    retry_approved,
-    run_daily,
-)
+from inkloop.core.daily import Busy, DailyResult
+from inkloop.core.sqlite_daily import run_daily_sqlite
 from inkloop.core.sqlite_import import import_legacy_workspace
 from inkloop.core.sqlite_migration import create_legacy_backup
+from inkloop.core.sqlite_publish import (
+    publish_delivery,
+    resolve_delivery_draft,
+    resolve_delivery_upload,
+    retry_approved_deliveries,
+)
+from inkloop.core.sqlite_review import approve_review_sqlite
+from inkloop.core.sqlite_state import SqliteState
 from inkloop.redaction import redact, setup_logging
 
 log = logging.getLogger("inkloop")
@@ -267,9 +265,11 @@ def cmd_preflight(_: argparse.Namespace) -> int:
             pass
     checks.append((font_ready, "找到宋体字体" if font_ready else "没有可用的中文宋体，封面会失败"))
     ws = workspace_path()
-    has_topic = next_topic(ws / "topics.md") is not None
-    checks.append((has_topic, "有待写选题" if has_topic else "topics.md 里没有待写选题"))
-    pending = pending_review_count(ws)
+    store = SqliteState(ws)
+    store.initialize()
+    has_topic = store.next_pending_topic() is not None
+    checks.append((has_topic, "有待写选题" if has_topic else "SQLite 里没有待写选题"))
+    pending = store.pending_review_count()
     room = pending < settings.pipeline.max_pending_review
     checks.append(
         (
@@ -295,7 +295,8 @@ def cmd_daily(_: argparse.Namespace) -> int:
         log.error("%s", e)  # noqa: TRY400 - ConfigError 已是可读提示，堆栈无用且可能更长
         return 1
     try:
-        retries = retry_approved(
+        SqliteState(workspace_path()).initialize()
+        retries = retry_approved_deliveries(
             workspace_path(), _wechat_client(secrets, settings), author=settings.wechat.author
         )
         retry_failed = False
@@ -338,7 +339,7 @@ def cmd_daily(_: argparse.Namespace) -> int:
         )
         return 1
     try:
-        result = run_daily(
+        result = run_daily_sqlite(
             workspace_path(),
             writer=writer,
             judge=judge,
@@ -372,6 +373,17 @@ def cmd_daily(_: argparse.Namespace) -> int:
     return 0 if level == logging.INFO and not retry_failed and not recovery_failed else 2
 
 
+def _delivery_for_day(day: str) -> str:
+    store = SqliteState(workspace_path())
+    task = store.get_task_by_day(day)
+    if task is None:
+        raise ValueError("该日期没有任务")
+    delivery = store.delivery_for_task(task.id)
+    if delivery is None:
+        raise ValueError("该日期没有已批准的投递")
+    return delivery.id
+
+
 def _store_approved(day: str) -> int:
     try:
         settings, secrets = load_settings(), load_secrets()
@@ -383,8 +395,12 @@ def _store_approved(day: str) -> int:
         return 1
 
     try:
-        result = publish_approved(
-            workspace_path(), day, _wechat_client(secrets, settings), author=settings.wechat.author
+        delivery_id = _delivery_for_day(day)
+        result = publish_delivery(
+            workspace_path(),
+            delivery_id,
+            _wechat_client(secrets, settings),
+            author=settings.wechat.author,
         )
     except (ConfigError, ValueError) as e:
         log.error("无法存入已审核稿：%s", e)  # noqa: TRY400 - 配置或输入错误只需可读提示
@@ -492,7 +508,7 @@ def _alert_ip_unlisted(settings: Settings, secrets: Secrets) -> None:
 
 
 def _alert_review_backlog(settings: Settings, secrets: Secrets) -> None:
-    pending = pending_review_count(workspace_path())
+    pending = SqliteState(workspace_path()).pending_review_count()
     today = datetime.now(ZoneInfo(settings.schedule.timezone)).date().isoformat()
     try:
         _send_alert_once(
@@ -550,9 +566,12 @@ def _send_alert_once(
 def cmd_review_approve(args: argparse.Namespace) -> int:
     """明确批准人工修订稿，然后尝试存入公众号草稿箱。"""
     try:
+        secrets = load_secrets()
         reviewed = parse_article(Path(args.file).read_text(encoding="utf-8"))
-        approve_review(workspace_path(), args.day, reviewed)
-    except (OSError, ValueError, ArticleError, Busy) as e:
+        if secrets.wechat is None:
+            raise ValueError("缺少公众号配置，无法绑定批准账号")
+        approve_review_sqlite(workspace_path(), args.day, reviewed, secrets.wechat.app_id)
+    except (ConfigError, OSError, ValueError, ArticleError, Busy) as e:
         log.error("无法批准审稿：%s", e)  # noqa: TRY400 - 输入错误只需可读提示
         return 1
     return _store_approved(args.day)
@@ -564,14 +583,15 @@ def cmd_draft_retry(args: argparse.Namespace) -> int:
 
 
 def _resolve_pending(args: argparse.Namespace, *, upload: bool) -> int:
-    resolve = resolve_upload if upload else resolve_draft
+    resolve = resolve_delivery_upload if upload else resolve_delivery_draft
     kind = "封面素材" if upload else "公众号草稿"
     try:
+        delivery_id = _delivery_for_day(args.day)
         resolve(
             workspace_path(),
-            args.day,
-            args.media_id,
+            delivery_id,
             args.attempt_id,
+            args.media_id,
             confirmed_absent=args.confirmed_absent,
         )
     except (OSError, ValueError, Busy) as e:

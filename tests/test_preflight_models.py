@@ -31,7 +31,6 @@ def test_preflight_rejects_invalid_model_url_without_echoing_credentials(
     monkeypatch.setattr(cli, "load_secrets", lambda: secrets)
     monkeypatch.setattr(cli, "workspace_path", lambda: tmp_path)
     monkeypatch.setattr(cli, "find_songti", lambda: tmp_path / "font.ttc")
-    monkeypatch.setattr(cli, "next_topic", lambda _path: "选题")
     monkeypatch.setattr(cli, "_check_schedule", lambda: (True, "已注册"))
     monkeypatch.setattr(cli.WeChatClient, "draft_count", lambda self: 0)
 

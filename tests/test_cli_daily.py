@@ -49,7 +49,8 @@ def test_daily_wires_clients_and_maps_status(monkeypatch: pytest.MonkeyPatch) ->
         seen.update(kw)
         return DailyResult("done", "ok")
 
-    monkeypatch.setattr(cli, "run_daily", fake_run)
+    monkeypatch.setattr(cli, "run_daily_sqlite", fake_run)
+    monkeypatch.setattr(cli, "retry_approved_deliveries", lambda *a, **k: [])
     assert cli.main(["daily"]) == 0
     assert seen["max_rounds"] == 2  # 每日任务封顶 2 轮自评改写
     assert seen["max_pending_review"] == 3
@@ -79,8 +80,8 @@ def test_daily_exit_codes(
             return "om_test"
 
     monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
-    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
-    monkeypatch.setattr(cli, "run_daily", lambda *a, **k: DailyResult(status, "m"))
+    monkeypatch.setattr(cli, "retry_approved_deliveries", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "run_daily_sqlite", lambda *a, **k: DailyResult(status, "m"))
     assert cli.main(["daily"]) == rc
     assert len(sent) == alert_count
 
@@ -97,12 +98,12 @@ def test_daily_crash_returns_1(monkeypatch: pytest.MonkeyPatch) -> None:
             return "om_test"
 
     monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
-    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "retry_approved_deliveries", lambda *a, **k: [])
 
     def boom(*_: Any, **__: Any) -> DailyResult:
         raise RuntimeError("x")
 
-    monkeypatch.setattr(cli, "run_daily", boom)
+    monkeypatch.setattr(cli, "run_daily_sqlite", boom)
     assert cli.main(["daily"]) == 1
     assert len(sent) == 1
     assert "无人值守" in sent[0]["message"]
@@ -124,7 +125,7 @@ def test_daily_retry_crash_sends_alert(monkeypatch: pytest.MonkeyPatch) -> None:
     def retry_boom(*_: Any, **__: Any) -> list[DailyResult]:
         raise RuntimeError("retry")
 
-    monkeypatch.setattr(cli, "retry_approved", retry_boom)
+    monkeypatch.setattr(cli, "retry_approved_deliveries", retry_boom)
     assert cli.main(["daily"]) == 1
     assert len(sent) == 1
     assert "无人值守" in sent[0]["message"]
@@ -142,8 +143,8 @@ def test_daily_failure_deduplicates_sends_once(monkeypatch: pytest.MonkeyPatch) 
             return "om_test"
 
     monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
-    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
-    monkeypatch.setattr(cli, "run_daily", lambda *a, **k: DailyResult("failed", "x"))
+    monkeypatch.setattr(cli, "retry_approved_deliveries", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "run_daily_sqlite", lambda *a, **k: DailyResult("failed", "x"))
     assert cli.main(["daily"]) == 2
     assert cli.main(["daily"]) == 2
     assert len(sent) == 1
@@ -173,9 +174,9 @@ def test_daily_retry_two_same_day_out_dirs_alert_each(
             DailyResult(status="failed", message="bad-2", out_dir=out_dir_2),
         ]
 
-    monkeypatch.setattr(cli, "retry_approved", fake_retry)
+    monkeypatch.setattr(cli, "retry_approved_deliveries", fake_retry)
     # 让 daily 主流程正常结束，只观察 retry 告警
-    monkeypatch.setattr(cli, "run_daily", lambda *a, **k: DailyResult("done", "ok"))
+    monkeypatch.setattr(cli, "run_daily_sqlite", lambda *a, **k: DailyResult("done", "ok"))
 
     assert cli.main(["daily"]) == 2  # retry_failed=True
     assert len(sent) == 2
@@ -203,7 +204,7 @@ def test_daily_recovery_failures_alert_each_and_deduplicate(
             return "om_test"
 
     monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
-    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "retry_approved_deliveries", lambda *a, **k: [])
 
     out_dir_1 = Path("out/2025-01-01")
     out_dir_2 = Path("out/2025-01-02")
@@ -218,7 +219,7 @@ def test_daily_recovery_failures_alert_each_and_deduplicate(
             ],
         )
 
-    monkeypatch.setattr(cli, "run_daily", fake_run)
+    monkeypatch.setattr(cli, "run_daily_sqlite", fake_run)
     assert cli.main(["daily"]) == 2
     assert len(sent) == 2
     keys = [item["key"] for item in sent]
@@ -245,12 +246,12 @@ def test_daily_recovery_no_failures_does_not_alert(
             return "om_test"
 
     monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
-    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "retry_approved_deliveries", lambda *a, **k: [])
 
     def fake_run(ws: Path, **kw: Any) -> DailyResult:
         return DailyResult("done", "ok")
 
-    monkeypatch.setattr(cli, "run_daily", fake_run)
+    monkeypatch.setattr(cli, "run_daily_sqlite", fake_run)
     assert cli.main(["daily"]) == 0
     assert sent == []
 
@@ -275,7 +276,7 @@ def test_daily_missing_model_alerts_when_feishu_configured(
             return "om_test"
 
     monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
-    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "retry_approved_deliveries", lambda *a, **k: [])
     Path(cli.secrets_path()).write_text(
         '[gemini]\napi_key = "g-key"\n[feishu]\napp_id = "cli-test"\napp_secret = "f-secret"\n',
         encoding="utf-8",
@@ -300,7 +301,7 @@ def test_daily_invalid_model_address_alerts_without_secret(
             return "om_test"
 
     monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
-    monkeypatch.setattr(cli, "retry_approved", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "retry_approved_deliveries", lambda *a, **k: [])
     sec = Path(cli.secrets_path())
     sec.write_text(
         '[gemini]\napi_key = "g-key"\n'
@@ -536,7 +537,9 @@ def test_find_draft_matches_title(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_preflight_all_ok(monkeypatch: pytest.MonkeyPatch, workspace_dir: Path) -> None:
-    (workspace_dir / "topics.md").write_text("- [ ] 芒市\n", encoding="utf-8")
+    store = cli.SqliteState(workspace_dir)
+    store.initialize()
+    store.create_topic("topic-1", "芒市")
     monkeypatch.setattr(cli.WeChatClient, "draft_count", lambda self: 1)
     monkeypatch.setattr(cli, "find_songti", lambda: Path("f.ttc"))
     monkeypatch.setattr(cli.ImageFont, "truetype", lambda *a, **k: object())
@@ -547,7 +550,9 @@ def test_preflight_all_ok(monkeypatch: pytest.MonkeyPatch, workspace_dir: Path) 
 def test_preflight_rejects_unloadable_cover_font(
     monkeypatch: pytest.MonkeyPatch, workspace_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (workspace_dir / "topics.md").write_text("- [ ] 芒市\n", encoding="utf-8")
+    store = cli.SqliteState(workspace_dir)
+    store.initialize()
+    store.create_topic("topic-1", "芒市")
     monkeypatch.setattr(cli.WeChatClient, "draft_count", lambda self: 1)
     monkeypatch.setattr(cli, "find_songti", lambda: Path("broken.otf"))
 

@@ -5,6 +5,26 @@ import pytest
 
 from inkloop import cli
 from inkloop.core.daily import Busy
+from inkloop.redaction import clear_registered_secrets
+
+
+@pytest.fixture(autouse=True)
+def workspace_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    clear_registered_secrets()
+    secrets = tmp_path / "home" / "secrets.toml"
+    secrets.parent.mkdir()
+    secrets.touch(mode=0o600)
+    secrets.write_text(
+        '[gemini]\napi_key = "g-key"\n[openai]\napi_key = "o-key"\n'
+        '[wechat]\napp_id = "wx1"\napp_secret = "w-secret"\n',
+        encoding="utf-8",
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "settings.toml").write_text('[gemini]\nwriter_model = "gemini-x"\n', encoding="utf-8")
+    monkeypatch.setenv("INKLOOP_SECRETS_FILE", str(secrets))
+    monkeypatch.setenv("INKLOOP_WORKSPACE", str(ws))
+    return ws
 
 
 def test_review_approve_uses_explicit_reviewed_file(
@@ -13,18 +33,20 @@ def test_review_approve_uses_explicit_reviewed_file(
     reviewed = tmp_path / "reviewed.md"
     reviewed.write_text("【标题】人工改过的标题\n【正文】\n人工改过的正文", encoding="utf-8")
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(cli, "workspace_path", lambda: tmp_path)
+    ws = tmp_path / "ws"
 
-    def approve(workspace: Path, day: str, article: Any) -> None:
-        seen.update(workspace=workspace, day=day, article=article)
+    def approve(workspace: Path, day: str, article: Any, account_id: str) -> tuple[str, str]:
+        seen.update(workspace=workspace, day=day, article=article, account=account_id)
+        return "delivery-1", day
 
-    monkeypatch.setattr(cli, "approve_review", approve)
+    monkeypatch.setattr(cli, "approve_review_sqlite", approve)
     monkeypatch.setattr(cli, "_store_approved", lambda day: seen.setdefault("stored", day) and 0)
 
     assert cli.main(["review-approve", "2026-12-03", "--file", str(reviewed)]) == 0
-    assert seen["workspace"] == tmp_path
+    assert seen["workspace"] == ws
     assert seen["day"] == seen["stored"] == "2026-12-03"
     assert seen["article"].title == "人工改过的标题"
+    assert seen["account"] == "wx1"
 
 
 def test_review_approve_rejects_unparseable_file(
@@ -32,12 +54,12 @@ def test_review_approve_rejects_unparseable_file(
 ) -> None:
     reviewed = tmp_path / "bad.md"
     reviewed.write_text("没有文章结构", encoding="utf-8")
-    monkeypatch.setattr(cli, "approve_review", lambda *_: pytest.fail("should not approve"))
+    monkeypatch.setattr(cli, "approve_review_sqlite", lambda *_: pytest.fail("should not approve"))
     assert cli.main(["review-approve", "2026-12-03", "--file", str(reviewed)]) == 1
 
 
 def test_draft_retry_does_not_approve(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "approve_review", lambda *_: pytest.fail("should not approve"))
+    monkeypatch.setattr(cli, "approve_review_sqlite", lambda *_: pytest.fail("should not approve"))
     monkeypatch.setattr(cli, "_store_approved", lambda day: 0 if day == "2026-12-03" else 1)
     assert cli.main(["draft-retry", "2026-12-03"]) == 0
 
@@ -46,20 +68,26 @@ def test_upload_resolve_requires_explicit_remote_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(cli, "workspace_path", lambda: tmp_path)
+    ws = tmp_path / "ws"
+    monkeypatch.setattr(cli, "_delivery_for_day", lambda day: f"delivery-{day}")
 
     def resolve(
-        workspace: Path, day: str, media_id: str | None, attempt_id: str, *, confirmed_absent: bool
+        workspace: Path,
+        delivery_id: str,
+        attempt_id: str,
+        media_id: str | None,
+        *,
+        confirmed_absent: bool,
     ) -> None:
         seen.update(
             workspace=workspace,
-            day=day,
+            delivery=delivery_id,
             media_id=media_id,
             attempt_id=attempt_id,
             absent=confirmed_absent,
         )
 
-    monkeypatch.setattr(cli, "resolve_upload", resolve)
+    monkeypatch.setattr(cli, "resolve_delivery_upload", resolve)
     assert (
         cli.main(
             ["upload-resolve", "2026-12-03", "--attempt-id", "attempt-a", "--confirmed-absent"]
@@ -67,8 +95,8 @@ def test_upload_resolve_requires_explicit_remote_result(
         == 0
     )
     assert seen == {
-        "workspace": tmp_path,
-        "day": "2026-12-03",
+        "workspace": ws,
+        "delivery": "delivery-2026-12-03",
         "media_id": None,
         "attempt_id": "attempt-a",
         "absent": True,
@@ -91,8 +119,9 @@ def test_review_commands_report_busy_without_traceback(
     def busy(*_args: object, **_kwargs: object) -> None:
         raise Busy("另一个任务正在运行")
 
-    monkeypatch.setattr(cli, "approve_review", busy)
-    monkeypatch.setattr(cli, "resolve_upload", busy)
+    monkeypatch.setattr(cli, "approve_review_sqlite", busy)
+    monkeypatch.setattr(cli, "_delivery_for_day", lambda day: "delivery-1")
+    monkeypatch.setattr(cli, "resolve_delivery_upload", busy)
     assert cli.main(["review-approve", "2026-12-03", "--file", str(reviewed)]) == 1
     assert (
         cli.main(
