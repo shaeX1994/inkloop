@@ -9,7 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from inkloop.core.article import Article, checked_article
@@ -93,6 +93,10 @@ CREATE TABLE IF NOT EXISTS legacy_drafts (
     day TEXT NOT NULL PRIMARY KEY REFERENCES tasks(day),
     draft_media_id TEXT NOT NULL,
     thumb_media_id TEXT
+);
+CREATE TABLE IF NOT EXISTS writing_checkpoints (
+    task_id TEXT NOT NULL PRIMARY KEY REFERENCES tasks(id),
+    state_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status_day ON tasks(status, day);
 CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status);
@@ -675,6 +679,34 @@ class SqliteState:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM tasks WHERE day = ?", (day,)).fetchone()
         return _task(row) if row else None
+
+    def get_writing_checkpoint(self, task_id: str) -> dict[str, Any]:
+        """运行期写作检查点；与迁移导入的 legacy_checkpoints 分开存放。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT state_json FROM writing_checkpoints WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        data = json.loads(row["state_json"]) if row else {}
+        if not isinstance(data, dict):
+            raise ValueError("写作检查点必须是 JSON 对象")  # noqa: TRY004 - 无效数据统一报告
+        return data
+
+    def save_writing_checkpoint(self, task_id: str, update: dict[str, Any]) -> None:
+        """合并保存写作进度；每一步生成/评审都落库，崩溃重跑只补未完成步骤。"""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT state_json FROM writing_checkpoints WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            data = json.loads(row["state_json"]) if row else {}
+            if not isinstance(data, dict):
+                raise ValueError("写作检查点必须是 JSON 对象")  # noqa: TRY004 - 无效数据统一报告
+            data.update(update)
+            conn.execute(
+                "INSERT INTO writing_checkpoints(task_id, state_json) VALUES (?, ?) "
+                "ON CONFLICT(task_id) DO UPDATE SET state_json = excluded.state_json",
+                (task_id, json.dumps(data, ensure_ascii=False, sort_keys=True)),
+            )
 
     def pending_review_count(self) -> int:
         """待人工审稿的任务数；用于积压上限判断。"""
