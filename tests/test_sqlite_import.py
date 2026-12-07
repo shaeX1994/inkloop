@@ -486,6 +486,175 @@ def test_upgrade_refuses_business_rows_and_modifications(tmp_path: Path) -> None
     assert store.get_topic("legacy-topic-1").status == "discarded"
 
 
+def test_import_rejects_wrong_article_field_types(tmp_path: Path) -> None:
+    """旧稿件字段类型错误必须在导入时拒绝，不能留到审稿才失败。"""
+    workspace = tmp_path / "workspace"
+    _state(workspace, "2026-12-02", {"topic": "选题", "article": {**_article(), "body": 123}})
+    with pytest.raises(ValueError, match="类型无效"):
+        import_legacy_workspace(workspace)
+    assert SqliteState(workspace).get_task("legacy-task-2026-12-02") is None
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "选题", "article": {**_article(), "references": [1]}},
+    )
+    with pytest.raises(ValueError, match="类型无效"):
+        import_legacy_workspace(workspace)
+
+
+def test_recheck_requires_source_topic_checked(tmp_path: Path) -> None:
+    """旧版导入的未核销草稿：源选题未打勾时，两个同快照入口都必须拒绝。"""
+    import hashlib
+    import zipfile
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    # 源选题未打勾，但检查点已有草稿 ID（旧版导入器会记为 drafted）
+    topics.write_text("- [ ] 已存稿 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8")
+    checkpoint = {"topic": "已存稿", "article": _article(), "draft_media_id": "draft-old"}
+    _state(workspace, "2026-12-02", checkpoint)
+    # 手工构造与当前源一致的备份和旧版遗留库
+    members = {
+        "topics.md": topics.read_bytes(),
+        "out/2026-12-02/state.json": (workspace / "out" / "2026-12-02" / "state.json").read_bytes(),
+    }
+    digest = hashlib.sha256()
+    for name, data in members.items():
+        digest.update(name.encode("utf-8"))
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    (workspace / "migration").mkdir()
+    backup_name = f"legacy-v1-{digest.hexdigest()}.zip"
+    with zipfile.ZipFile(workspace / "migration" / backup_name, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    store = SqliteState(workspace)
+    store.initialize()
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "INSERT INTO topics(id, title, source, status, revision) "
+            "VALUES ('legacy-topic-1', '已存稿', 'legacy', 'drafted', 1)"
+        )
+        conn.execute(
+            "INSERT INTO tasks(id, day, topic_id, status) "
+            "VALUES ('legacy-task-2026-12-02', '2026-12-02', 'legacy-topic-1', 'drafted')"
+        )
+        conn.execute(
+            "INSERT INTO legacy_checkpoints(day, state_json) VALUES ('2026-12-02', ?)",
+            (json.dumps(checkpoint, ensure_ascii=False, sort_keys=True),),
+        )
+        conn.execute(
+            "INSERT INTO legacy_drafts(day, draft_media_id) VALUES ('2026-12-02', 'draft-old')"
+        )
+        conn.execute(
+            "INSERT INTO legacy_migrations(id, backup_name, topics_count, tasks_count) "
+            "VALUES ('v1', ?, 1, 1)",
+            (backup_name,),
+        )
+    with pytest.raises(ValueError, match="核销"):
+        import_legacy_workspace(workspace)
+    with pytest.raises(ValueError, match="核销"):
+        rebuild_legacy_import(workspace)
+
+
+def test_rebuild_refuses_draft_regression(tmp_path: Path) -> None:
+    """恢复较早检查点会使已存草稿任务倒退时，重建必须整笔拒绝。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [x] 已存稿 <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8")
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "已存稿", "article": _article(), "draft_media_id": "draft-old"},
+    )
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    # 操作者恢复了较早的检查点：草稿 ID 消失，选题回到待审
+    topics.write_text("- [ ] 已存稿 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8")
+    _state(workspace, "2026-12-02", {"topic": "已存稿", "article": _article()})
+    with pytest.raises(ValueError, match="倒退"):
+        rebuild_legacy_import(workspace)
+    task = store.get_task("legacy-task-2026-12-02")
+    assert task is not None
+    assert task.status == "drafted"
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT draft_media_id FROM legacy_drafts").fetchone()[0] == "draft-old"
+
+
+def test_upgrade_accepts_original_backup_with_pending_flag(tmp_path: Path) -> None:
+    """原备份含旧版待对账标记、当前快照已修正时，归属升级与重建应成功。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [x] 已存稿 <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8")
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "已存稿", "article": _article(), "draft_media_id": "draft-old"},
+    )
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    # 模拟旧版导入：原备份的检查点带 draft_pending，但当时被记为 drafted
+    backup = next((workspace / "migration").glob("legacy-v1-*.zip"))
+    import zipfile
+
+    with zipfile.ZipFile(backup) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    old_state = json.loads(members["out/2026-12-02/state.json"].decode("utf-8"))
+    old_state["draft_pending"] = True
+    members["out/2026-12-02/state.json"] = json.dumps(old_state, ensure_ascii=False).encode()
+    import hashlib
+
+    digest = hashlib.sha256()
+    for name, data in members.items():
+        digest.update(name.encode("utf-8"))
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    renamed = backup.with_name(f"legacy-v1-{digest.hexdigest()}.zip")
+    with zipfile.ZipFile(renamed, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    backup.unlink()
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DELETE FROM legacy_rows")
+        conn.execute("DELETE FROM legacy_baseline")
+        conn.execute("UPDATE legacy_migrations SET backup_name = ?", (renamed.name,))
+        conn.execute(
+            "UPDATE legacy_checkpoints SET state_json = ? WHERE day = '2026-12-02'",
+            (json.dumps(old_state, ensure_ascii=False, sort_keys=True),),
+        )
+    # 当前快照已修正（无待对账标记），新增一个待写选题触发重建
+    topics.write_text("- [x] 已存稿 <!-- 2026-12-02 已存草稿 -->\n- [ ] 新选题\n", encoding="utf-8")
+    result = rebuild_legacy_import(workspace)
+    assert result.rebuilt is True
+    assert store.get_task("legacy-task-2026-12-02").status == "drafted"
+    assert store.get_topic("legacy-topic-2").status == "pending"
+
+
+def test_upgrade_refuses_tampered_backup_content(tmp_path: Path) -> None:
+    """备份内容被替换（即使重打包）时，名称摘要核验必须拒绝升级。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] 第一篇\n", encoding="utf-8")
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    _simulate_pre_ownership_import(store)
+    backup = next((workspace / "migration").glob("legacy-v1-*.zip"))
+    import zipfile
+
+    with zipfile.ZipFile(backup) as archive:
+        members = {name: archive.read(name) for name in archive.namelist()}
+    members["topics.md"] = "- [ ] 被篡改\n".encode()
+    with zipfile.ZipFile(backup, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    (workspace / "topics.md").write_text("- [ ] 第一篇\n- [ ] 第二篇\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="摘要不一致"):
+        rebuild_legacy_import(workspace)
+
+
 def test_rebuild_preserves_caller_owned_legacy_prefixed_rows(tmp_path: Path) -> None:
     """调用方自建的 legacy- 前缀 ID 不是迁移行，重建不得删除。"""
     workspace = tmp_path / "workspace"
@@ -558,7 +727,13 @@ def test_rebuild_refuses_when_legacy_rows_are_referenced(tmp_path: Path) -> None
     _state(workspace, "2026-12-02", {"topic": "第一篇", "article": _article()})
     import_legacy_workspace(workspace)
     store = SqliteState(workspace)
-    store.record_review("manual-review", "legacy-version-2026-12-02", "rejected", "account")
+    store.record_review(
+        "manual-review",
+        "legacy-version-2026-12-02",
+        "rejected",
+        "account",
+        expected_article_json=json.dumps(_article(), ensure_ascii=False, sort_keys=True),
+    )
     topics.write_text("- [ ] 第一篇 <!-- inkloop:2026-12-02 -->\n- [ ] 第二篇\n", encoding="utf-8")
 
     # 审稿会推进任务/选题状态，基线守卫先发现业务修改；同样拒绝重建

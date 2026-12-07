@@ -165,6 +165,32 @@ def test_invalid_expected_content_is_rejected(tmp_path: Path) -> None:
     assert store.get_review("review-bad") is None
 
 
+def test_replaceable_legacy_version_requires_review_snapshot(tmp_path: Path) -> None:
+    """可被重建替换的迁移版本：缺少审阅内容快照时拒绝批准。"""
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    task_id = _task(store)
+    article = _article("迁移稿件")
+    version = store.save_version("version-one", task_id, 1, article)
+    task = store.get_task(task_id)
+    assert task is not None
+    assert store.transition(task_id, task.revision, "awaiting_review") is not None
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("INSERT INTO legacy_rows(kind, row_id) VALUES ('version', ?)", (version.id,))
+    with pytest.raises(ValueError, match="必须提供审阅时的稿件内容"):
+        store.record_review("review-no-snapshot", version.id, "approved", "wechat-account")
+    assert store.get_review("review-no-snapshot") is None
+    snapshot = json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True)
+    approved = store.record_review(
+        "review-with-snapshot",
+        version.id,
+        "approved",
+        "wechat-account",
+        expected_article_json=snapshot,
+    )
+    assert approved.version_id == version.id
+
+
 def test_review_and_state_update_roll_back_together(tmp_path: Path) -> None:
     store = SqliteState(tmp_path / "workspace")
     store.initialize()

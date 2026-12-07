@@ -305,6 +305,12 @@ class SqliteState:
             ).fetchone()
             if version is None:
                 raise ValueError("稿件版本不存在")
+            replaceable = conn.execute(
+                "SELECT 1 FROM legacy_rows WHERE kind = 'version' AND row_id = ?",
+                (version_id,),
+            ).fetchone()
+            if replaceable is not None and expected_article_json is None:
+                raise ValueError("迁移版本可被重建替换，必须提供审阅时的稿件内容")
             if expected_article_json is not None:
                 try:
                     expected = json.dumps(

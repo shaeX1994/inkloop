@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -95,6 +96,37 @@ def _status(state: dict[str, Any], topic: _Topic) -> str:
     return "awaiting_review" if state.get("article") or complete_best else "writing"
 
 
+def _validated_article(data: dict[str, Any]) -> Article:
+    """迁移只要求旧稿件可安全表达：校验字段类型，不套用审定的长度上限。"""
+    article = Article.from_dict(data)
+    for name in ("title", "cover_phrase", "digest", "body"):
+        if not isinstance(getattr(article, name), str):
+            raise ValueError("旧稿件字段类型无效")  # noqa: TRY004 - 无效旧数据统一报告 ValueError
+    if not isinstance(article.references, list) or not all(
+        isinstance(item, str) for item in article.references
+    ):
+        raise ValueError("旧稿件参考来源类型无效")
+    return article
+
+
+def _article_data(state: dict[str, Any]) -> Any:
+    return (
+        state.get("approved_article")
+        or state.get("article")
+        or (state.get("best") if state.get("phase") == "complete" else None)
+        or state.get("candidate")
+    )
+
+
+def _snapshot_digest(snapshot: dict[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    for name, data in snapshot.items():
+        digest.update(name.encode("utf-8"))
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
 def _link_topics(topics: list[_Topic], states: dict[str, dict[str, Any]]) -> dict[str, _Topic]:
     if any(topic.status == "drafted" and topic.day not in states for topic in topics):
         raise ValueError("已完成选题缺少对应的旧检查点")
@@ -125,8 +157,63 @@ def _link_topics(topics: list[_Topic], states: dict[str, dict[str, Any]]) -> dic
     return linked
 
 
-def _recheck_imported_drafts(conn: sqlite3.Connection) -> None:
-    """旧版本可能把未核销的草稿导入为已完成；幂等重跑时按当前语义复核。"""
+def _status_legacy(state: dict[str, Any]) -> str:
+    """旧版导入器的历史语义：有草稿 ID 即 drafted，不查待投递标记与核销。
+
+    仅用于解析原迁移备份以核验归属；当前快照仍走 _status 的严格规则。
+    """
+    if state.get("draft_media_id"):
+        if not isinstance(state["draft_media_id"], str):
+            raise ValueError("旧草稿 ID 无效")
+        return "drafted"
+    if state.get("review_approved") or state.get("thumb_media_id"):
+        raise ValueError("原迁移备份包含旧版无法导入的待投递任务")
+    complete_best = (
+        state.get("phase") == "complete" and state.get("best") and state.get("score") is not None
+    )
+    return "awaiting_review" if state.get("article") or complete_best else "writing"
+
+
+def _link_topics_legacy(
+    topics: list[_Topic], states: dict[str, dict[str, Any]]
+) -> dict[str, _Topic]:
+    """按历史语义关联备份中的选题与检查点；结构约束与当前规则一致。"""
+    if any(topic.status == "drafted" and topic.day not in states for topic in topics):
+        raise ValueError("已完成选题缺少对应的旧检查点")
+    by_day = {topic.day: topic for topic in topics if topic.day is not None}
+    if len(by_day) != sum(topic.day is not None for topic in topics):
+        raise ValueError("多个旧选题绑定同一日期")
+    linked: dict[str, _Topic] = {}
+    used_ids: set[str] = set()
+    for day, state in states.items():
+        topic = by_day.get(day)
+        if topic is None:
+            title = state.get("topic")
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("旧检查点缺少选题")
+            matches = [item for item in topics if item.title == title and item.day is None]
+            if len(matches) > 1:
+                raise ValueError("同名旧选题无法确定检查点归属")
+            topic = matches[0] if matches else _Topic(f"legacy-topic-{day}", title, "pending", None)
+            if not matches:
+                topics.append(topic)
+        if topic.id in used_ids:
+            raise ValueError("一个旧选题被多个检查点占用")
+        if state.get("topic") and state["topic"] != topic.title:
+            raise ValueError("旧检查点与已领取选题不一致")
+        topic.status = _status_legacy(state)
+        linked[day] = topic
+        used_ids.add(topic.id)
+    return linked
+
+
+def _recheck_imported_drafts(conn: sqlite3.Connection, topics: list[_Topic]) -> None:
+    """旧版本可能把未核销的草稿导入为已完成；幂等重跑时按当前语义复核。
+
+    源选题的打勾状态由调用方从当前 topics.md 解析传入；
+    不依赖可能缺失的 topic_marked 字段。
+    """
+    by_day = {topic.day: topic for topic in topics if topic.day is not None}
     rows = conn.execute(
         "SELECT d.day, c.state_json, t.status FROM legacy_drafts d "
         "JOIN legacy_checkpoints c ON c.day = d.day "
@@ -134,7 +221,14 @@ def _recheck_imported_drafts(conn: sqlite3.Connection) -> None:
     ).fetchall()
     for row in rows:
         state = json.loads(row["state_json"])
-        if state.get("upload_pending") or state.get("draft_pending") or row["status"] != "drafted":
+        source = by_day.get(row["day"])
+        if (
+            state.get("upload_pending")
+            or state.get("draft_pending")
+            or row["status"] != "drafted"
+            or source is None
+            or source.status != "drafted"
+        ):
             raise ValueError("已导入的旧草稿未完成核销或待对账，须先对账并重建迁移副本")
 
 
@@ -162,7 +256,7 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
             if previous is not None:
                 if previous["backup_name"] != backup.name:
                     raise ValueError("旧数据已迁移，当前工作区内容与迁移快照不同")
-                _recheck_imported_drafts(conn)
+                _recheck_imported_drafts(conn, topics)
                 return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
             if conn.execute("SELECT 1 FROM topics LIMIT 1").fetchone() is not None:
                 raise ValueError("SQLite 已有选题，不能覆盖现有业务状态")
@@ -213,16 +307,11 @@ def _insert_legacy(
             "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
             (day, json.dumps(state, ensure_ascii=False, sort_keys=True)),
         )
-        article_data = (
-            state.get("approved_article")
-            or state.get("article")
-            or (state.get("best") if state.get("phase") == "complete" else None)
-            or state.get("candidate")
-        )
+        article_data = _article_data(state)
         if article_data:
             if not isinstance(article_data, dict):
                 raise ValueError("旧稿件结构无效")
-            article = Article.from_dict(article_data)
+            article = _validated_article(article_data)
             conn.execute(
                 "INSERT INTO article_versions(id, task_id, number, article_json) "
                 "VALUES (?, ?, 1, ?)",
@@ -271,6 +360,35 @@ def _guard_unchanged_baseline(
                 raise ValueError("迁移数据已被业务操作修改，不能重建覆盖")
 
 
+def _guard_no_draft_regression(
+    conn: sqlite3.Connection, topics: list[_Topic], states: dict[str, dict[str, Any]]
+) -> None:
+    """已存草稿的任务不得因重建倒退：远端草稿可能仍在，本地记录不能丢。
+
+    新快照必须保留每个已导入 drafted 任务的核销选题与草稿 ID；
+    否则拒绝整笔重建，须先在远端撤销草稿或完成对账。
+    """
+    rows = conn.execute(
+        "SELECT t.day, t.status, d.draft_media_id FROM tasks t "
+        "JOIN legacy_drafts d ON d.day = t.day"
+    ).fetchall()
+    if not rows:
+        return
+    linked = _link_topics(topics, states)
+    for row in rows:
+        if row["status"] != "drafted":
+            continue
+        topic = linked.get(row["day"])
+        state = states.get(row["day"])
+        if (
+            topic is None
+            or topic.status != "drafted"
+            or state is None
+            or state.get("draft_media_id") != row["draft_media_id"]
+        ):
+            raise ValueError("重建会使已存草稿任务倒退或丢失草稿记录，须先撤销远端草稿或对账")
+
+
 _BACKUP_NAME = re.compile(r"^legacy-v1-[0-9a-f]{64}\.zip$")
 
 
@@ -290,9 +408,11 @@ def _backfill_ownership(conn: sqlite3.Connection, workspace: Path, backup_name: 
         raise ValueError("原迁移备份缺失或路径异常，不能核验归属")
     with zipfile.ZipFile(resolved) as archive:
         snapshot = {name: archive.read(name) for name in archive.namelist()}
+    if _snapshot_digest(snapshot) != backup_name[len("legacy-v1-") : -len(".zip")]:
+        raise ValueError("原迁移备份内容与名称摘要不一致，不能核验归属")
     topics = _topics(snapshot.get("topics.md", b""))
     states = _states(snapshot)
-    linked = _link_topics(topics, states)
+    linked = _link_topics_legacy(topics, states)
     expected: dict[str, dict[str, tuple[Any, ...]]] = {
         "topics": {},
         "tasks": {},
@@ -304,17 +424,12 @@ def _backfill_ownership(conn: sqlite3.Connection, workspace: Path, backup_name: 
     for day, state in states.items():
         topic = linked[day]
         expected["tasks"][f"legacy-task-{day}"] = (day, topic.id, topic.status, 0)
-        article_data = (
-            state.get("approved_article")
-            or state.get("article")
-            or (state.get("best") if state.get("phase") == "complete" else None)
-            or state.get("candidate")
-        )
+        article_data = _article_data(state)
         if article_data:
             if not isinstance(article_data, dict):
                 raise ValueError("原迁移备份中的稿件结构无效")
             payload = json.dumps(
-                Article.from_dict(article_data).to_dict(), ensure_ascii=False, sort_keys=True
+                _validated_article(article_data).to_dict(), ensure_ascii=False, sort_keys=True
             )
             expected["article_versions"][f"legacy-version-{day}"] = (
                 f"legacy-task-{day}",
@@ -382,7 +497,7 @@ def rebuild_legacy_import(workspace: Path) -> ImportResult:
             if previous is None:
                 raise ValueError("尚未导入旧数据，请先执行 migrate-import")
             if previous["backup_name"] == backup.name:
-                _recheck_imported_drafts(conn)
+                _recheck_imported_drafts(conn, topics)
                 return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
             _backfill_ownership(conn, workspace, previous["backup_name"])
             owned_topics = _owned_ids(conn, "topic")
@@ -416,6 +531,7 @@ def rebuild_legacy_import(workspace: Path) -> ImportResult:
                 raise ValueError("迁移数据已有新增稿件版本，不能重建覆盖")
             if conn.execute("SELECT 1 FROM reviews LIMIT 1").fetchone() is not None:
                 raise ValueError("迁移数据已被审稿或投递引用，不能重建覆盖")
+            _guard_no_draft_regression(conn, topics, states)
             conn.execute("DELETE FROM legacy_drafts")
             conn.execute("DELETE FROM legacy_checkpoints")
             _delete_owned(conn, "article_versions", owned_versions)
