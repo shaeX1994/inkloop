@@ -1,0 +1,195 @@
+"""将旧工作区选题和检查点导入 SQLite，保留原文件供回退。"""
+
+from __future__ import annotations
+
+import json
+import re
+import zipfile
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from inkloop.core.article import Article
+from inkloop.core.daily import workspace_lock
+from inkloop.core.sqlite_migration import _snapshot, create_legacy_backup
+from inkloop.core.sqlite_state import SqliteState
+
+_TOPIC = re.compile(r"^- \[([ xX])\]\s*(.+)$")
+_CLAIM = re.compile(r"\s*<!-- inkloop:(\d{4}-\d{2}-\d{2}) -->")
+_DONE = re.compile(r"\s*<!-- (\d{4}-\d{2}-\d{2}) 已存草稿 -->")
+
+
+@dataclass
+class _Topic:
+    id: str
+    title: str
+    status: str
+    day: str | None
+
+
+@dataclass(frozen=True)
+class ImportResult:
+    backup: Path
+    topics: int
+    tasks: int
+    already_imported: bool
+
+
+def _topics(raw: bytes) -> list[_Topic]:
+    topics = []
+    for line_number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        match = _TOPIC.match(line.strip())
+        if match is None:
+            continue
+        text = match.group(2)
+        claim = _CLAIM.search(text)
+        done = _DONE.search(text)
+        title = _DONE.sub("", _CLAIM.sub("", text)).strip()
+        if not title:
+            raise ValueError("旧选题存在空标题")
+        day = claim.group(1) if claim else done.group(1) if done else None
+        status = "drafted" if match.group(1).lower() == "x" else "pending"
+        topics.append(_Topic(f"legacy-topic-{line_number}", title, status, day))
+    return topics
+
+
+def _states(snapshot: dict[str, bytes]) -> dict[str, dict[str, Any]]:
+    states = {}
+    for name, raw in snapshot.items():
+        if not name.startswith("out/"):
+            continue
+        day = name.split("/")[1]
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("旧检查点必须是 JSON 对象")  # noqa: TRY004 - 无效旧数据统一报告
+        states[day] = data
+    return states
+
+
+def _status(state: dict[str, Any]) -> str:
+    if state.get("draft_media_id"):
+        if not isinstance(state["draft_media_id"], str):
+            raise ValueError("旧草稿 ID 无效")
+        return "drafted"
+    if (
+        state.get("review_approved")
+        or state.get("thumb_media_id")
+        or state.get("upload_pending")
+        or state.get("draft_pending")
+    ):
+        raise ValueError("存在待投递的旧任务，需先在旧流程完成或人工对账")
+    complete_best = (
+        state.get("phase") == "complete" and state.get("best") and state.get("score") is not None
+    )
+    return "awaiting_review" if state.get("article") or complete_best else "writing"
+
+
+def _link_topics(topics: list[_Topic], states: dict[str, dict[str, Any]]) -> dict[str, _Topic]:
+    if any(topic.status == "drafted" and topic.day not in states for topic in topics):
+        raise ValueError("已完成选题缺少对应的旧检查点")
+    by_day = {topic.day: topic for topic in topics if topic.day is not None}
+    if len(by_day) != sum(topic.day is not None for topic in topics):
+        raise ValueError("多个旧选题绑定同一日期")
+    linked: dict[str, _Topic] = {}
+    used_ids: set[str] = set()
+    for day, state in states.items():
+        topic = by_day.get(day)
+        if topic is None:
+            title = state.get("topic")
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("旧检查点缺少选题")
+            matches = [item for item in topics if item.title == title and item.day is None]
+            if len(matches) > 1:
+                raise ValueError("同名旧选题无法确定检查点归属")
+            topic = matches[0] if matches else _Topic(f"legacy-topic-{day}", title, "pending", None)
+            if not matches:
+                topics.append(topic)
+        if topic.id in used_ids:
+            raise ValueError("一个旧选题被多个检查点占用")
+        if state.get("topic") and state["topic"] != topic.title:
+            raise ValueError("旧检查点与已领取选题不一致")
+        topic.status = _status(state)
+        linked[day] = topic
+        used_ids.add(topic.id)
+    return linked
+
+
+def import_legacy_workspace(workspace: Path) -> ImportResult:
+    """只迁移可安全表达的旧状态；任何冲突使整笔导入回滚。"""
+    backup = create_legacy_backup(workspace)
+    out_dir = workspace / "out"
+    store = SqliteState(workspace)
+    store.initialize()
+    with workspace_lock(out_dir / ".daily.lock"):
+        snapshot = _snapshot(workspace, workspace.resolve(), out_dir)
+        with zipfile.ZipFile(backup) as archive:
+            if archive.namelist() != list(snapshot) or any(
+                archive.read(name) != data for name, data in snapshot.items()
+            ):
+                raise ValueError("旧数据在备份后发生变化，请重试迁移")
+        topics = _topics(snapshot.get("topics.md", b""))
+        states = _states(snapshot)
+        with closing(store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                "SELECT backup_name, topics_count, tasks_count "
+                "FROM legacy_migrations WHERE id = 'v1'"
+            ).fetchone()
+            if previous is not None:
+                if previous["backup_name"] != backup.name:
+                    raise ValueError("旧数据已迁移，当前工作区内容与迁移快照不同")
+                return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
+            if conn.execute("SELECT 1 FROM topics LIMIT 1").fetchone() is not None:
+                raise ValueError("SQLite 已有选题，不能覆盖现有业务状态")
+
+            linked = _link_topics(topics, states)
+
+            for topic in topics:
+                revision = 0 if topic.status == "pending" else 1
+                conn.execute(
+                    "INSERT INTO topics(id, title, source, status, revision) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (topic.id, topic.title, "legacy", topic.status, revision),
+                )
+            for day, state in states.items():
+                topic = linked[day]
+                conn.execute(
+                    "INSERT INTO tasks(id, day, topic_id, status) VALUES (?, ?, ?, ?)",
+                    (f"legacy-task-{day}", day, topic.id, topic.status),
+                )
+                conn.execute(
+                    "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
+                    (day, json.dumps(state, ensure_ascii=False, sort_keys=True)),
+                )
+                article_data = (
+                    state.get("approved_article")
+                    or state.get("article")
+                    or (state.get("best") if state.get("phase") == "complete" else None)
+                    or state.get("candidate")
+                )
+                if article_data:
+                    if not isinstance(article_data, dict):
+                        raise ValueError("旧稿件结构无效")
+                    article = Article.from_dict(article_data)
+                    conn.execute(
+                        "INSERT INTO article_versions(id, task_id, number, article_json) "
+                        "VALUES (?, ?, 1, ?)",
+                        (
+                            f"legacy-version-{day}",
+                            f"legacy-task-{day}",
+                            json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True),
+                        ),
+                    )
+                if topic.status == "drafted":
+                    conn.execute(
+                        "INSERT INTO legacy_drafts(day, draft_media_id, thumb_media_id) "
+                        "VALUES (?, ?, ?)",
+                        (day, state["draft_media_id"], state.get("thumb_media_id")),
+                    )
+            conn.execute(
+                "INSERT INTO legacy_migrations(id, backup_name, topics_count, tasks_count) "
+                "VALUES ('v1', ?, ?, ?)",
+                (backup.name, len(topics), len(states)),
+            )
+    return ImportResult(backup, len(topics), len(states), False)

@@ -20,3 +20,5 @@
 - [checkpoint-recovery-isolation](review-learnings/checkpoint-recovery-isolation.md)：逐项隔离损坏检查点与恢复失败，保住当天任务
 - [stable-creation-identity](review-learnings/stable-creation-identity.md)：创建请求的稳定 ID 由调用方持有，重试才不会生成重复记录
 - [approval-as-evidence](review-learnings/approval-as-evidence.md)：批准必须绑定稿件版本与账号，并以审稿记录驱动状态流转
+- [migration-snapshot-integrity](review-learnings/migration-snapshot-integrity.md)：迁移快照须覆盖同一时刻的真实源数据并拒绝异常路径
+- [migration-recovery-semantics](review-learnings/migration-recovery-semantics.md)：按旧流程恢复语义导入检查点并固定迁移统计口径

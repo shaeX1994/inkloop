@@ -1,0 +1,251 @@
+"""旧任务导入必须原子、可重试，并保留历史草稿来源。"""
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from inkloop import cli
+from inkloop.core.sqlite_import import import_legacy_workspace
+from inkloop.core.sqlite_state import SqliteState
+
+
+def _state(workspace: Path, day: str, data: dict[str, object]) -> None:
+    path = workspace / "out" / day / "state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def _article() -> dict[str, object]:
+    return {
+        "title": "标题",
+        "cover_phrase": "封面",
+        "digest": "摘要",
+        "body": "正文",
+        "references": [],
+    }
+
+
+def test_import_preserves_pending_review_and_historic_draft(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [ ] 待写\n"
+        "- [x] 已存稿 <!-- 2026-12-02 已存草稿 -->\n"
+        "- [ ] 待审 <!-- inkloop:2026-12-03 -->\n",
+        encoding="utf-8",
+    )
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "已存稿", "article": _article(), "draft_media_id": "draft-old"},
+    )
+    _state(workspace, "2026-12-03", {"topic": "待审", "article": _article()})
+
+    result = import_legacy_workspace(workspace)
+    assert (result.topics, result.tasks, result.already_imported) == (3, 2, False)
+    store = SqliteState(workspace)
+    assert store.get_task("legacy-task-2026-12-02").status == "drafted"
+    assert store.get_task("legacy-task-2026-12-03").status == "awaiting_review"
+    assert store.get_version("legacy-version-2026-12-03").article.title == "标题"
+    assert store.get_topic("legacy-topic-1").status == "pending"
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT draft_media_id FROM legacy_drafts").fetchone()[0] == "draft-old"
+        assert conn.execute("SELECT COUNT(*) FROM legacy_checkpoints").fetchone()[0] == 2
+    assert import_legacy_workspace(workspace).already_imported is True
+
+
+def test_incomplete_candidate_remains_writing(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _state(workspace, "2026-12-02", {"topic": "选题", "candidate": _article(), "phase": "judge"})
+
+    result = import_legacy_workspace(workspace)
+    assert result.topics == 1
+    assert SqliteState(workspace).get_task("legacy-task-2026-12-02").status == "writing"
+    assert import_legacy_workspace(workspace).topics == 1
+
+
+def test_completed_review_checkpoint_imports_best_article_for_review(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    best = {**_article(), "title": "最佳稿"}
+    candidate = {**_article(), "title": "未提升的候选稿"}
+    _state(
+        workspace,
+        "2026-12-02",
+        {
+            "topic": "选题",
+            "phase": "complete",
+            "best": best,
+            "candidate": candidate,
+            "score": 4.1,
+        },
+    )
+
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    task = store.get_task("legacy-task-2026-12-02")
+    version = store.get_version("legacy-version-2026-12-02")
+    assert task is not None
+    assert task.status == "awaiting_review"
+    assert version is not None
+    assert version.article.title == "最佳稿"
+
+
+def test_incomplete_best_checkpoint_remains_writing(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "选题", "phase": "judge", "best": _article(), "score": 4.1},
+    )
+
+    import_legacy_workspace(workspace)
+    task = SqliteState(workspace).get_task("legacy-task-2026-12-02")
+    assert task is not None
+    assert task.status == "writing"
+
+
+def test_retry_preserves_original_import_counts_after_new_business_topic(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] 旧选题\n", encoding="utf-8")
+
+    first = import_legacy_workspace(workspace)
+    assert (first.topics, first.tasks) == (1, 0)
+    store = SqliteState(workspace)
+    store.create_topic("new-topic", "迁移后的新选题")
+
+    retry = import_legacy_workspace(workspace)
+    assert (retry.topics, retry.tasks, retry.already_imported) == (1, 0, True)
+    assert store.get_topic("new-topic") is not None
+
+
+def test_drafted_import_uses_reviewed_article(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    initial = _article()
+    reviewed = {**initial, "title": "审定标题"}
+    _state(
+        workspace,
+        "2026-12-02",
+        {
+            "topic": "选题",
+            "article": initial,
+            "approved_article": reviewed,
+            "review_approved": True,
+            "draft_media_id": "draft-old",
+        },
+    )
+
+    import_legacy_workspace(workspace)
+    version = SqliteState(workspace).get_version("legacy-version-2026-12-02")
+    assert version is not None
+    assert version.article.title == "审定标题"
+
+
+def test_completed_topic_without_checkpoint_is_rejected(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [x] 已存稿 <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="缺少对应"):
+        import_legacy_workspace(workspace)
+
+
+def test_import_rejects_linked_database(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    external = tmp_path / "unrelated.db"
+    external.write_bytes(b"original")
+    try:
+        (workspace / "inkloop.db").symlink_to(external)
+    except OSError:
+        pytest.skip("当前平台不允许创建文件符号链接")
+
+    with pytest.raises(ValueError, match="符号链接"):
+        import_legacy_workspace(workspace)
+    assert external.read_bytes() == b"original"
+
+
+def test_import_rejects_changed_source_after_commit(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 第一篇\n", encoding="utf-8")
+    import_legacy_workspace(workspace)
+    topics.write_text("- [ ] 第二篇\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="已迁移"):
+        import_legacy_workspace(workspace)
+    assert SqliteState(workspace).get_topic("legacy-topic-1").title == "第一篇"
+
+
+def test_import_rejects_ambiguous_same_title_without_claim(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] 同名\n- [ ] 同名\n", encoding="utf-8")
+    _state(workspace, "2026-12-02", {"topic": "同名", "article": _article()})
+
+    with pytest.raises(ValueError, match="同名"):
+        import_legacy_workspace(workspace)
+    with sqlite3.connect(SqliteState(workspace).path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 0
+
+
+def test_import_rejects_claimed_topic_mismatch(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [ ] 选题甲 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8"
+    )
+    _state(workspace, "2026-12-02", {"topic": "选题乙", "article": _article()})
+
+    with pytest.raises(ValueError, match="不一致"):
+        import_legacy_workspace(workspace)
+    with sqlite3.connect(SqliteState(workspace).path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 0
+
+
+def test_import_rejects_unbound_approval_without_partial_write(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] 待写\n", encoding="utf-8")
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "待写", "review_approved": True, "approved_article": _article()},
+    )
+
+    with pytest.raises(ValueError, match="待投递"):
+        import_legacy_workspace(workspace)
+    with sqlite3.connect(SqliteState(workspace).path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 0
+
+
+def test_import_cli_reports_failure_without_personal_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] personal-title\n", encoding="utf-8")
+    _state(workspace, "2026-12-02", {"topic": "personal-title", "review_approved": True})
+    monkeypatch.setenv("INKLOOP_WORKSPACE", str(workspace))
+
+    assert cli.main(["migrate-import"]) == 1
+    output = capsys.readouterr()
+    assert "旧数据导入失败" in output.out
+    assert "personal-title" not in output.out + output.err
+
+
+def test_import_cli_reports_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] 第一篇\n", encoding="utf-8")
+    monkeypatch.setenv("INKLOOP_WORKSPACE", str(workspace))
+
+    assert cli.main(["migrate-import"]) == 0
+    assert "1 个选题、0 个任务" in capsys.readouterr().out

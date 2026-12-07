@@ -78,6 +78,21 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
     delivery_id TEXT NOT NULL REFERENCES deliveries(id),
     kind TEXT NOT NULL CHECK (kind IN ('upload', 'draft'))
 );
+CREATE TABLE IF NOT EXISTS legacy_migrations (
+    id TEXT NOT NULL PRIMARY KEY,
+    backup_name TEXT NOT NULL,
+    topics_count INTEGER NOT NULL,
+    tasks_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS legacy_checkpoints (
+    day TEXT NOT NULL PRIMARY KEY REFERENCES tasks(day),
+    state_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS legacy_drafts (
+    day TEXT NOT NULL PRIMARY KEY REFERENCES tasks(day),
+    draft_media_id TEXT NOT NULL,
+    thumb_media_id TEXT
+);
 """
 
 
@@ -146,6 +161,8 @@ class SqliteState:
         self.path = workspace / "inkloop.db"
 
     def _connect(self) -> sqlite3.Connection:
+        if self.path.is_symlink():
+            raise ValueError("SQLite 数据库不能是符号链接")
         conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -153,6 +170,8 @@ class SqliteState:
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_symlink():
+            raise ValueError("SQLite 数据库不能是符号链接")
         if os.name != "nt":
             self.path.parent.chmod(0o700)
             fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
