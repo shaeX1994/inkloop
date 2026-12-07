@@ -1,5 +1,6 @@
 """运行路径切换所需的只读查询：按日取任务、积压计数、恢复与重试列表。"""
 
+import sqlite3
 from pathlib import Path
 
 from inkloop.core.article import Article
@@ -118,3 +119,58 @@ def test_delivery_for_task_and_retryable_list(tmp_path: Path) -> None:
     done = store.resolve_draft(uploaded.id, "dr-a", "draft")
     assert done.status == "drafted"
     assert store.retryable_deliveries() == []
+
+
+def test_pending_order_survives_vacuum(tmp_path: Path) -> None:
+    """同级选题按持久创建序号排序，VACUUM 重排 rowid 后顺序不变。"""
+    store = _store(tmp_path)
+    store.create_topic("zebra", "先创建")
+    store.create_topic("alpha", "后创建")
+    first = store.next_pending_topic()
+    assert first is not None
+    assert first.id == "zebra"
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("VACUUM")
+    after = store.next_pending_topic()
+    assert after is not None
+    assert after.id == "zebra"
+    claimed = store.claim_next("2026-12-05")
+    assert claimed is not None
+    assert claimed.topic_id == "zebra"
+
+
+def test_initialize_backfills_creation_order_for_legacy_database(tmp_path: Path) -> None:
+    """旧库没有 created_seq 列：初始化按现有 rowid 顺序一次性回填。"""
+    store = _store(tmp_path)
+    store.create_topic("first", "先")
+    store.create_topic("second", "后")
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP INDEX idx_topics_status_priority")
+        conn.execute("ALTER TABLE topics DROP COLUMN created_seq")
+    SqliteState(tmp_path / "workspace").initialize()
+    topic = store.next_pending_topic()
+    assert topic is not None
+    assert topic.id == "first"
+    # 回填后新建选题排在既有选题之后
+    store.create_topic("third", "新")
+    with sqlite3.connect(store.path) as conn:
+        seqs = dict(conn.execute("SELECT id, created_seq FROM topics"))
+    assert seqs["third"] > seqs["second"] > seqs["first"]
+
+
+def test_retryable_deliveries_ordered_by_task_day(tmp_path: Path) -> None:
+    """重试列表按任务日期先后，与旧流程按日重试一致，不受投递 ID 影响。"""
+    store = _store(tmp_path)
+    for day, topic_id, version_id, review_id, delivery_id in (
+        ("2026-12-05", "t-old", "v-old", "r-old", "z-delivery"),
+        ("2026-12-06", "t-new", "v-new", "r-new", "a-delivery"),
+    ):
+        store.create_topic(topic_id, f"选题 {day}")
+        task = store.claim_next(day)
+        assert task is not None
+        store.save_version(version_id, task.id, 1, _article())
+        assert store.transition(task.id, task.revision, "awaiting_review") is not None
+        store.record_review(review_id, version_id, "approved", "account")
+        store.prepare_delivery(delivery_id, review_id, "account")
+    ordered = store.retryable_deliveries()
+    assert [d.id for d in ordered] == ["z-delivery", "a-delivery"]

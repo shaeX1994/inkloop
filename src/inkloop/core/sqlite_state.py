@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS topics (
     status TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'writing', 'awaiting_review', 'revising',
                           'approved', 'drafted', 'discarded')),
-    revision INTEGER NOT NULL DEFAULT 0
+    revision INTEGER NOT NULL DEFAULT 0,
+    created_seq INTEGER
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT NOT NULL PRIMARY KEY,
@@ -93,6 +94,8 @@ CREATE TABLE IF NOT EXISTS legacy_drafts (
     draft_media_id TEXT NOT NULL,
     thumb_media_id TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_status_day ON tasks(status, day);
+CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status);
 """
 
 
@@ -179,6 +182,18 @@ class SqliteState:
             self.path.chmod(0o600)
         with closing(self._connect()) as conn:
             conn.executescript(_SCHEMA)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(topics)")}
+            if "created_seq" not in columns:
+                # 旧库升级：按当前 rowid 顺序一次性固定创建序号，此后 VACUUM/重建不再改变领取顺序
+                conn.execute("ALTER TABLE topics ADD COLUMN created_seq INTEGER")
+                conn.execute(
+                    "UPDATE topics SET created_seq = "
+                    "(SELECT COUNT(*) FROM topics t2 WHERE t2.rowid <= topics.rowid)"
+                )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_topics_status_priority "
+                "ON topics(status, priority DESC, created_seq ASC)"
+            )
 
     def create_topic(
         self, topic_id: str, title: str, *, priority: int = 0, source: str | None = None
@@ -189,8 +204,10 @@ class SqliteState:
         topic = Topic(topic_id, title.strip(), priority, source, "pending", 0)
         with closing(self._connect()) as conn:
             conn.execute(
-                "INSERT INTO topics(id, title, priority, source, status) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO topics(id, title, priority, source, status, created_seq) "
+                "VALUES (?, ?, ?, ?, ?, "
+                "(SELECT COALESCE(MAX(created_seq), 0) + 1 FROM topics)) "
+                "ON CONFLICT(id) DO NOTHING",
                 (topic.id, topic.title, topic.priority, topic.source, topic.status),
             )
             row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
@@ -666,7 +683,7 @@ class SqliteState:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM topics WHERE status = 'pending' "
-                "ORDER BY priority DESC, rowid ASC LIMIT 1"
+                "ORDER BY priority DESC, created_seq ASC LIMIT 1"
             ).fetchone()
         return _topic(row) if row else None
 
@@ -700,10 +717,17 @@ class SqliteState:
         return _delivery(row) if row else None
 
     def retryable_deliveries(self) -> list[Delivery]:
-        """已批准且可自动重试的投递（ready/uploaded）；待对账的不自动重发。"""
+        """已批准且可自动重试的投递（ready/uploaded）；待对账的不自动重发。
+
+        按任务日期先后排序，与旧流程按日重试一致，先处理最旧的稿件。
+        """
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM deliveries WHERE status IN ('ready', 'uploaded') ORDER BY id ASC"
+                "SELECT d.* FROM deliveries d "
+                "JOIN reviews r ON r.id = d.review_id "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "JOIN tasks t ON t.id = v.task_id "
+                "WHERE d.status IN ('ready', 'uploaded') ORDER BY t.day ASC, d.id ASC"
             ).fetchall()
         return [_delivery(row) for row in rows]
 
