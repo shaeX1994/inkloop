@@ -67,10 +67,15 @@ def _states(snapshot: dict[str, bytes]) -> dict[str, dict[str, Any]]:
     return states
 
 
-def _status(state: dict[str, Any]) -> str:
+def _status(state: dict[str, Any], topic: _Topic) -> str:
     if state.get("draft_media_id"):
         if not isinstance(state["draft_media_id"], str):
             raise ValueError("旧草稿 ID 无效")
+        # 旧流程先记草稿 ID、再核销选题（打勾）、最后写 topic_marked（daily.State.finished）。
+        # 选题已打勾即核销证据（兼容无 topic_marked 的早期检查点）；
+        # 未打勾的中途退出检查点须先在旧流程重试核销或对账，不能当作完整交接。
+        if topic.status != "drafted":
+            raise ValueError("旧草稿已记录但选题未完成核销，须先在旧流程完成核销或对账")
         return "drafted"
     if (
         state.get("review_approved")
@@ -109,7 +114,7 @@ def _link_topics(topics: list[_Topic], states: dict[str, dict[str, Any]]) -> dic
             raise ValueError("一个旧选题被多个检查点占用")
         if state.get("topic") and state["topic"] != topic.title:
             raise ValueError("旧检查点与已领取选题不一致")
-        topic.status = _status(state)
+        topic.status = _status(state, topic)
         linked[day] = topic
         used_ids.add(topic.id)
     return linked
