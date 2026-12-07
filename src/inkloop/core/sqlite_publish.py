@@ -1,0 +1,268 @@
+"""SQLite 投递编排：封面生成缓存、人工对账、错误分类与本地产物落盘。
+
+远端写入与尝试状态由 LockedDelivery 在跨调用工作区锁内完成；
+本层只做锁外的本地准备（封面、HTML）与失败后的安全诊断，不持久化远端状态。
+自动对账区间由本层持锁，期间旧发送者无法插入新的写入。
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from uuid import uuid4
+
+from inkloop.core.article import Article, render_html
+from inkloop.core.cover import CoverError, is_valid_jpeg, make_cover
+from inkloop.core.daily import (
+    IP_NOT_LISTED,
+    Busy,
+    DailyResult,
+    PublicationUncertain,
+    topic_place,
+)
+from inkloop.core.sqlite_delivery import LockedDelivery
+from inkloop.core.sqlite_state import Delivery, SqliteState
+from inkloop.ports import DefiniteWriteFailure, Publisher
+
+log = logging.getLogger(__name__)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _failure_result(
+    delivery_id: str,
+    error: object,
+    store: SqliteState,
+    out_dir: Path,
+) -> DailyResult:
+    """按当前投递状态分类失败；待对账时附当前尝试 ID，绝不自动重发。"""
+    message = (
+        f"公众号接口错误码 {error.error_code}"
+        if isinstance(error, DefiniteWriteFailure)
+        else f"{type(error).__name__}（详情请查看服务端记录）"
+    )
+    current = store.get_delivery(delivery_id)
+    pending_id = None
+    if current is not None:
+        if current.status == "upload_pending":
+            pending_id = current.upload_attempt_id
+        elif current.status == "draft_pending":
+            pending_id = current.draft_attempt_id
+    if isinstance(error, DefiniteWriteFailure) and error.error_code == IP_NOT_LISTED:
+        status = "ip_unlisted"
+    elif pending_id is not None:
+        status = "needs_reconciliation"
+    else:
+        status = "failed"
+    attempt = f"；待核对尝试 ID：{pending_id}" if status == "needs_reconciliation" else ""
+    return DailyResult(status, f"存草稿失败：{message}{attempt}。文章与封面在 {out_dir}", out_dir)
+
+
+def _prepare_cover(out_dir: Path, article: Article, topic_title: str) -> Path:
+    """封面短语变化或图片损坏时重建；生成失败抛 CoverError 由调用方分类。"""
+    cover = out_dir / "cover.jpg"
+    marker = out_dir / "cover.phrase"
+    cached_phrase = marker.read_text(encoding="utf-8") if marker.is_file() else None
+    if cached_phrase != article.cover_phrase or not is_valid_jpeg(cover):
+        make_cover(article.cover_phrase, topic_place(topic_title), cover)
+        _atomic_write(marker, article.cover_phrase)
+    return cover
+
+
+def _reconcile_pending_draft(
+    locked: LockedDelivery,
+    delivery_id: str,
+    article: Article,
+    publisher: Publisher,
+) -> None:
+    """对账上次结果未知的草稿提交；查远端与补记在锁边界内一次完成。"""
+    reconciled = locked.find_and_reconcile_draft(delivery_id, article.title, publisher)
+    if reconciled is not None:
+        log.info("草稿箱里已有这篇，补记 media_id")
+        return
+    raise PublicationUncertain("草稿提交结果未知，自动对账未找到，需确认后再重试")
+
+
+def _send_steps(
+    store: SqliteState,
+    locked: LockedDelivery,
+    delivery_id: str,
+    *,
+    article: Article,
+    cover: Path,
+    publisher: Publisher,
+    author: str,
+) -> None:
+    """按当前状态推进上传与草稿提交；每步的锁与尝试持久化由 LockedDelivery 完成。"""
+    current = store.get_delivery(delivery_id)
+    if current is None:
+        raise ValueError("投递记录不存在")
+    if current.status == "upload_pending":
+        raise PublicationUncertain("封面上传结果未知，请先核对永久素材，避免重复上传")
+    if current.status == "draft_pending":
+        _reconcile_pending_draft(locked, delivery_id, article, publisher)
+        return
+    if current.status == "ready":
+        uploaded = locked.upload_cover(delivery_id, current.revision, uuid4().hex, cover, publisher)
+        if uploaded is None:
+            raise ValueError("封面上传未开始：投递状态已变化")
+        current = uploaded
+    if current.status == "uploaded":
+        drafted = locked.submit_draft(delivery_id, current.revision, uuid4().hex, author, publisher)
+        if drafted is None:
+            raise ValueError("草稿提交未开始：投递状态已变化")
+
+
+def _prepare_products(
+    out_dir: Path, article: Article, topic_title: str
+) -> tuple[Path | None, str | None]:
+    """落盘 HTML 并准备封面；返回 (封面路径, 错误消息)。"""
+    content = render_html(article)  # 后续排版器接在这里、微信提交之前
+    _atomic_write(out_dir / "article.html", content)
+    try:
+        return _prepare_cover(out_dir, article, topic_title), None
+    except CoverError as e:
+        return None, f"封面生成失败：{e}"
+
+
+def _delivery_context(store: SqliteState, delivery: Delivery) -> tuple[Article, str, Path] | None:
+    """解析投递关联的批准稿件与选题；记录不完整时返回 None。"""
+    review = store.get_review(delivery.review_id)
+    version = store.get_version(review.version_id) if review else None
+    task = store.get_task(version.task_id) if version else None
+    topic = store.get_topic(task.topic_id) if task else None
+    if review is None or version is None or task is None or topic is None:
+        return None
+    return version.article, topic.title, store.path.parent / "out" / task.day
+
+
+def publish_delivery(
+    workspace: Path,
+    delivery_id: str,
+    publisher: Publisher | None,
+    *,
+    author: str = "",
+) -> DailyResult:
+    """已批准投递的封面与草稿编排；批准与账号绑定由存储层守卫。"""
+    store = SqliteState(workspace)
+    locked = LockedDelivery(store)
+    delivery = store.get_delivery(delivery_id)
+    if delivery is None:
+        return DailyResult("failed", "投递记录不存在")
+    context = _delivery_context(store, delivery)
+    if context is None:
+        return DailyResult("failed", "投递缺少完整的批准、稿件或选题记录")
+    article, topic_title, out_dir = context
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if delivery.status == "drafted":
+        return DailyResult("done", f"已存入草稿箱：《{article.title}》", out_dir)
+    cover, local_error = _prepare_products(out_dir, article, topic_title)
+    if local_error is None and publisher is None:
+        local_error = "未配置公众号密钥，文章和封面已存在本地"
+    if local_error is not None or cover is None or publisher is None:
+        return DailyResult("failed", local_error or "本地准备失败", out_dir)
+    return _send_and_classify(
+        store,
+        locked,
+        delivery_id,
+        article,
+        cover,
+        publisher=publisher,
+        author=author,
+        out_dir=out_dir,
+    )
+
+
+def _send_and_classify(
+    store: SqliteState,
+    locked: LockedDelivery,
+    delivery_id: str,
+    article: Article,
+    cover: Path,
+    *,
+    publisher: Publisher,
+    author: str,
+    out_dir: Path,
+) -> DailyResult:
+    try:
+        _send_steps(
+            store,
+            locked,
+            delivery_id,
+            article=article,
+            cover=cover,
+            publisher=publisher,
+            author=author,
+        )
+    except Busy as e:
+        return DailyResult("busy", str(e))
+    except Exception as e:  # noqa: BLE001 - 任何失败都返回安全诊断供 CLI 告警
+        return _failure_result(delivery_id, e, store, out_dir)
+    return DailyResult("done", f"已存入草稿箱：《{article.title}》", out_dir)
+
+
+def _retry_one(
+    workspace: Path, delivery_id: str, publisher: Publisher | None, author: str
+) -> DailyResult:
+    try:
+        return publish_delivery(workspace, delivery_id, publisher, author=author)
+    except Exception as e:  # noqa: BLE001 - 逐篇隔离，返回安全失败结果供 CLI 告警
+        log.warning("重试投递失败")
+        log.debug("失败类型：%s", type(e).__name__)
+        return DailyResult("failed", "重试草稿失败")
+
+
+def retry_approved_deliveries(
+    workspace: Path, publisher: Publisher | None, *, author: str = ""
+) -> list[DailyResult]:
+    """按任务日期先后重试可自动重试的投递；单篇失败不阻断其他稿件。"""
+    store = SqliteState(workspace)
+    return [
+        _retry_one(workspace, delivery.id, publisher, author)
+        for delivery in store.retryable_deliveries()
+    ]
+
+
+def _checked_resolution(media_id: str | None, confirmed_absent: bool, attempt_id: str) -> None:
+    if (not media_id and not confirmed_absent) or (
+        media_id is not None and (confirmed_absent or not media_id.strip())
+    ):
+        raise ValueError("必须提供 media_id，或明确确认远端不存在")
+    if not attempt_id.strip():
+        raise ValueError("必须提供待核对的尝试 ID")
+
+
+def resolve_delivery_upload(
+    workspace: Path,
+    delivery_id: str,
+    attempt_id: str,
+    media_id: str | None,
+    *,
+    confirmed_absent: bool = False,
+) -> Delivery:
+    """人工核对永久素材后经锁边界记录；尝试 ID 必须匹配当前待对账记录。"""
+    _checked_resolution(media_id, confirmed_absent, attempt_id)
+    store = SqliteState(workspace)
+    return LockedDelivery(store).reconcile_upload(
+        delivery_id, attempt_id, media_id, confirmed_absent=confirmed_absent
+    )
+
+
+def resolve_delivery_draft(
+    workspace: Path,
+    delivery_id: str,
+    attempt_id: str,
+    media_id: str | None,
+    *,
+    confirmed_absent: bool = False,
+) -> Delivery:
+    """人工核对草稿后经锁边界记录；确认存在时在同一事务核销任务与选题。"""
+    _checked_resolution(media_id, confirmed_absent, attempt_id)
+    store = SqliteState(workspace)
+    return LockedDelivery(store).reconcile_draft(
+        delivery_id, attempt_id, media_id, confirmed_absent=confirmed_absent
+    )
