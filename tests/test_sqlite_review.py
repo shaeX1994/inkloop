@@ -62,15 +62,42 @@ def test_approve_modified_content_saves_new_version(tmp_path: Path) -> None:
     assert review.version_id == latest.id
 
 
-def test_approve_requires_waiting_task(tmp_path: Path) -> None:
+def test_approve_requires_existing_task(tmp_path: Path) -> None:
     store = SqliteState(tmp_path / "workspace")
     store.initialize()
     with pytest.raises(ValueError, match="没有任务"):
         approve_review_sqlite(tmp_path / "workspace", "2026-12-05", _article(), "wx")
-    store.create_topic("t1", "选题")
-    assert store.claim_next("2026-12-05") is not None
+    # 已废弃且无稿件：拒绝
+    store2 = SqliteState(tmp_path / "second")
+    store2.initialize()
+    store2.create_topic("t2", "选题")
+    task2 = store2.claim_next("2026-12-05")
+    assert task2 is not None
+    assert store2.transition(task2.id, task2.revision, "discarded") is not None
     with pytest.raises(ValueError, match="没有待审稿件"):
-        approve_review_sqlite(tmp_path / "workspace", "2026-12-05", _article(), "wx")
+        approve_review_sqlite(tmp_path / "second", "2026-12-05", _article(), "wx")
+
+
+def test_writing_task_manual_fallback_approval(tmp_path: Path) -> None:
+    """自动稿未达标停在 writing 时，人工修订稿可显式送审并批准。"""
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-05")
+    assert task is not None
+    assert task.status == "writing"
+    delivery_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article("人工兜底稿"), "wx-account"
+    )
+    after = store.get_task_by_day("2026-12-05")
+    assert after is not None
+    assert after.status == "approved"
+    latest = store.latest_version(after.id)
+    assert latest is not None
+    assert latest.article.title == "人工兜底稿"
+    delivery = store.get_delivery(delivery_id)
+    assert delivery is not None
+    assert delivery.status == "ready"
 
 
 def test_no_replacement_after_remote_submission(tmp_path: Path) -> None:

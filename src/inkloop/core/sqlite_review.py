@@ -27,7 +27,15 @@ def approve_review_sqlite(
             raise ValueError("该日期没有任务")
         version = store.latest_version(task.id)
         if version is None:
-            raise ValueError("该日期没有待审稿件")
+            if task.status != "writing":
+                raise ValueError("该日期没有待审稿件")
+            # 自动稿未达标时任务停在 writing：人工修订稿是显式兜底，
+            # 先送审再批准，全程仍由人发起
+            version = store.save_version(uuid4().hex, task.id, 1, article)
+            updated = store.transition(task.id, task.revision, "awaiting_review")
+            if updated is None:
+                raise ValueError("任务状态已变化，请重跑")
+            task = updated
         delivery = store.delivery_for_task(task.id)
         if delivery is not None:
             if delivery.status != "ready" or delivery.thumb_media_id or delivery.draft_media_id:
@@ -40,7 +48,7 @@ def approve_review_sqlite(
             ):
                 raise ValueError("已有批准记录，不能原地替换审定稿")
             return delivery.id, task.day
-        if task.status not in ("awaiting_review", "revising"):
+        if task.status not in ("awaiting_review", "revising", "writing"):
             raise ValueError("任务当前不等待人工审稿")
         payload = json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True)
         current_payload = json.dumps(version.article.to_dict(), ensure_ascii=False, sort_keys=True)
@@ -60,6 +68,11 @@ def approve_review_sqlite(
                 if refreshed is None or refreshed.status != "revising":
                     raise ValueError("任务状态已变化，请重跑")
                 task = refreshed
+            elif task.status == "writing":
+                updated = store.transition(task.id, task.revision, "awaiting_review")
+                if updated is None:
+                    raise ValueError("任务状态已变化，请重跑")
+                task = updated
             approved_version = store.save_version(uuid4().hex, task.id, version.number + 1, article)
             updated = store.transition(task.id, task.revision, "awaiting_review")
             if updated is None:

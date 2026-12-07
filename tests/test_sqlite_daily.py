@@ -87,6 +87,34 @@ def test_daily_claims_writes_and_saves_for_review(tmp_path: Path) -> None:
     assert writer.calls == 0
 
 
+def test_rerun_reuses_saved_first_version_after_crash(tmp_path: Path) -> None:
+    """save_version 已提交但状态未流转时，重跑复用首版而不是再分配版本 1。"""
+    import sqlite3
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    first = _run(tmp_path / "workspace")
+    assert first.status == "awaiting_review"
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    version = store.latest_version(task.id)
+    assert version is not None
+    # 模拟崩溃回退：任务回到 writing，但首版已保存
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE tasks SET status = 'writing', revision = 0 WHERE id = ?", (task.id,))
+        conn.execute("UPDATE topics SET status = 'writing', revision = 1 WHERE id = 't1'")
+    writer = FakeWriter()
+    again = _run(tmp_path / "workspace", writer=writer)
+    assert again.status == "awaiting_review"
+    assert writer.calls == 0  # 检查点已完成，不重新生成
+    after = store.get_task_by_day("2026-12-02")
+    assert after is not None
+    assert after.status == "awaiting_review"
+    reused = store.latest_version(after.id)
+    assert reused is not None
+    assert reused.id == version.id
+
+
 def test_no_topic_and_backlog(tmp_path: Path) -> None:
     store = _store(tmp_path)
     assert _run(tmp_path / "workspace").status == "no_topic"

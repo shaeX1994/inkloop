@@ -79,7 +79,10 @@ def _run_task(
         else:
             message = "评审未完成，稿件进度已保存，下次重跑只补评审"
         return DailyResult("failed", message, out_dir)
-    store.save_version(uuid4().hex, task.id, 1, draft.article)
+    # 崩溃恢复：save_version 已提交但状态未流转时，复用已保存的首版，不重新分配 ID
+    existing = store.latest_version(task.id)
+    if existing is None:
+        store.save_version(uuid4().hex, task.id, 1, draft.article)
     updated = store.transition(task.id, task.revision, "awaiting_review")
     if updated is None:
         return DailyResult("failed", "任务状态已变化，请重跑", out_dir)
