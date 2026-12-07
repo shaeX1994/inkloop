@@ -1,0 +1,288 @@
+"""SQLite 投递编排：封面缓存、对账、错误分类与逐篇隔离。"""
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from inkloop.core.article import Article
+from inkloop.core.cover import CoverError
+from inkloop.core.daily import workspace_lock
+from inkloop.core.sqlite_publish import (
+    publish_delivery,
+    resolve_delivery_draft,
+    resolve_delivery_upload,
+    retry_approved_deliveries,
+)
+from inkloop.core.sqlite_state import SqliteState
+from inkloop.ports import DefiniteWriteFailure
+
+
+class _Publisher:
+    def __init__(self) -> None:
+        self.upload_calls = 0
+        self.draft_calls = 0
+        self.find_calls = 0
+        self.found: str | None = None
+        self.last_article: dict[str, Any] | None = None
+
+    def upload_image(self, path: Path) -> str:
+        return self.upload_image_bytes(path.name, path.read_bytes())
+
+    def upload_image_bytes(self, filename: str, content: bytes) -> str:
+        self.upload_calls += 1
+        return "thumb"
+
+    def add_draft(self, article: dict[str, Any]) -> str:
+        self.draft_calls += 1
+        self.last_article = article
+        return "draft"
+
+    def find_draft(self, title: str, thumb_media_id: str) -> str | None:
+        self.find_calls += 1
+        return self.found
+
+
+def _approved(tmp_path: Path, day: str = "2026-12-05") -> tuple[SqliteState, str]:
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    store.create_topic("topic", "选题｜副题")
+    task = store.claim_next(day)
+    assert task is not None
+    store.save_version("version", task.id, 1, Article("标题", "封面短语", "摘要", "正文"))
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+    store.record_review("review", "version", "approved", "account")
+    delivery = store.prepare_delivery("delivery", "review", "account")
+    return store, delivery.id
+
+
+def test_publish_creates_cover_html_and_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, delivery_id = _approved(tmp_path)
+    made: list[str] = []
+
+    def fake_cover(phrase: str, place: str, out: Path, font_path: Path | None = None) -> Path:
+        made.append(f"{phrase}|{place}")
+        out.write_bytes(b"jpeg")
+        return out
+
+    monkeypatch.setattr("inkloop.core.sqlite_publish.make_cover", fake_cover)
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: p.is_file())
+    publisher = _Publisher()
+    result = publish_delivery(tmp_path / "workspace", delivery_id, publisher, author="作者")
+    assert result.status == "done"
+    assert made == ["封面短语|选题"]
+    assert publisher.last_article is not None
+    assert publisher.last_article["title"] == "标题"
+    assert publisher.last_article["author"] == "作者"
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    assert (out_dir / "article.html").is_file()
+    assert (out_dir / "cover.jpg").is_file()
+    done = store.get_delivery(delivery_id)
+    assert done is not None
+    assert done.status == "drafted"
+    # 幂等：已完成再跑不触达远端，封面短语未变不重建
+    again = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
+    assert again.status == "done"
+    assert (publisher.upload_calls, publisher.draft_calls, len(made)) == (1, 1, 1)
+
+
+def test_cover_regenerates_when_phrase_changes_or_file_corrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store, delivery_id = _approved(tmp_path)
+    made: list[str] = []
+
+    def fake_cover(phrase: str, place: str, out: Path, font_path: Path | None = None) -> Path:
+        made.append(phrase)
+        out.write_bytes(b"jpeg")
+        return out
+
+    monkeypatch.setattr("inkloop.core.sqlite_publish.make_cover", fake_cover)
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: p.is_file())
+
+    class FailDraft(_Publisher):
+        def add_draft(self, article: dict[str, Any]) -> str:
+            raise DefiniteWriteFailure("rejected", error_code=45009)
+
+    first = publish_delivery(tmp_path / "workspace", delivery_id, FailDraft())
+    assert first.status == "failed"
+    assert made == ["封面短语"]
+    # 封面文件损坏：重建
+    cover = tmp_path / "workspace" / "out" / "2026-12-05" / "cover.jpg"
+    cover.write_bytes(b"")
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: False)
+    second = publish_delivery(tmp_path / "workspace", delivery_id, FailDraft())
+    assert second.status == "failed"
+    assert made == ["封面短语", "封面短语"]
+
+
+def test_cover_failure_returns_failed_without_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, delivery_id = _approved(tmp_path)
+
+    def broken_cover(phrase: str, place: str, out: Path, font_path: Path | None = None) -> Path:
+        raise CoverError("找不到中文字体")
+
+    monkeypatch.setattr("inkloop.core.sqlite_publish.make_cover", broken_cover)
+    publisher = _Publisher()
+    result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
+    assert result.status == "failed"
+    assert "封面生成失败" in result.message
+    assert (publisher.upload_calls, publisher.draft_calls) == (0, 0)
+
+
+def test_missing_publisher_keeps_local_products(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, delivery_id = _approved(tmp_path)
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: p.is_file())
+    result = publish_delivery(tmp_path / "workspace", delivery_id, None)
+    assert result.status == "failed"
+    assert "未配置公众号密钥" in result.message
+
+
+def test_ip_unlisted_and_unknown_result_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, delivery_id = _approved(tmp_path)
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: True)
+
+    class IpRejected(_Publisher):
+        def upload_image_bytes(self, filename: str, content: bytes) -> str:
+            raise DefiniteWriteFailure("ip not listed", error_code=40164)
+
+    ip_result = publish_delivery(tmp_path / "workspace", delivery_id, IpRejected())
+    assert ip_result.status == "ip_unlisted"
+    assert "40164" in ip_result.message
+
+    class Uncertain(_Publisher):
+        def upload_image_bytes(self, filename: str, content: bytes) -> str:
+            raise TimeoutError("unknown")
+
+    uncertain = publish_delivery(tmp_path / "workspace", delivery_id, Uncertain())
+    assert uncertain.status == "needs_reconciliation"
+    assert "待核对尝试 ID" in uncertain.message
+    pending = store.get_delivery(delivery_id)
+    assert pending is not None
+    assert pending.status == "upload_pending"
+    # 待对账时再次运行不自动重发
+    publisher = _Publisher()
+    blocked = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
+    assert blocked.status == "needs_reconciliation"
+    assert publisher.upload_calls == 0
+
+
+def test_draft_pending_auto_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, delivery_id = _approved(tmp_path)
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: True)
+    uploaded = store.begin_upload(delivery_id, 0, "up-a")
+    assert uploaded is not None
+    done_upload = store.resolve_upload(delivery_id, "up-a", "thumb")
+    pending = store.begin_draft(delivery_id, done_upload.revision, "dr-a")
+    assert pending is not None
+
+    publisher = _Publisher()
+    publisher.found = "draft-existing"
+    found_result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
+    assert found_result.status == "done"
+    assert publisher.draft_calls == 0
+    reconciled = store.get_delivery(delivery_id)
+    assert reconciled is not None
+    assert reconciled.status == "drafted"
+    assert reconciled.draft_media_id == "draft-existing"
+    task = store.get_task_by_day("2026-12-05")
+    assert task is not None
+    assert task.status == "drafted"
+
+    # 查不到时保持待人工核对，不自动重发
+    store2, delivery2 = _approved(tmp_path / "second")
+    up = store2.begin_upload(delivery2, 0, "up-b")
+    assert up is not None
+    up_done = store2.resolve_upload(delivery2, "up-b", "thumb")
+    assert store2.begin_draft(delivery2, up_done.revision, "dr-b") is not None
+    miss = _Publisher()
+    miss.found = None
+    miss_result = publish_delivery(tmp_path / "second" / "workspace", delivery2, miss)
+    assert miss_result.status == "needs_reconciliation"
+    assert miss.draft_calls == 0
+    still = store2.get_delivery(delivery2)
+    assert still is not None
+    assert still.status == "draft_pending"
+
+
+def test_busy_lock_returns_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, delivery_id = _approved(tmp_path)
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: True)
+    lock_path = store.path.parent / "out" / ".daily.lock"
+    with workspace_lock(lock_path):
+        result = publish_delivery(tmp_path / "workspace", delivery_id, _Publisher())
+    assert result.status == "busy"
+
+
+def test_retry_isolates_failures_and_orders_by_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _ = _approved(tmp_path, day="2026-12-05")
+    store.create_topic("topic2", "选题二")
+    task2 = store.claim_next("2026-12-06")
+    assert task2 is not None
+    store.save_version("version2", task2.id, 1, Article("标题二", "封面二", "摘要", "正文"))
+    assert store.transition(task2.id, task2.revision, "awaiting_review") is not None
+    store.record_review("review2", "version2", "approved", "account")
+    store.prepare_delivery("delivery2", "review2", "account")
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: True)
+    calls: list[str] = []
+
+    class FirstFails(_Publisher):
+        def upload_image_bytes(self, filename: str, content: bytes) -> str:
+            calls.append(filename)
+            if len(calls) == 1:
+                raise DefiniteWriteFailure("rejected", error_code=45009)
+            return "thumb"
+
+    results = retry_approved_deliveries(tmp_path / "workspace", FirstFails())
+    assert [r.status for r in results] == ["failed", "done"]
+    assert len(calls) == 2
+
+
+def test_missing_delivery_and_resolution_validation(tmp_path: Path) -> None:
+    store, delivery_id = _approved(tmp_path)
+    missing = publish_delivery(tmp_path / "workspace", "no-such", _Publisher())
+    assert missing.status == "failed"
+    with pytest.raises(ValueError, match="media_id"):
+        resolve_delivery_upload(tmp_path / "workspace", delivery_id, "up-a", None)
+    with pytest.raises(ValueError, match="media_id"):
+        resolve_delivery_draft(
+            tmp_path / "workspace", delivery_id, "dr-a", "x", confirmed_absent=True
+        )
+    with pytest.raises(ValueError, match="尝试 ID"):
+        resolve_delivery_upload(tmp_path / "workspace", delivery_id, " ", "thumb")
+    pending = store.begin_upload(delivery_id, 0, "up-a")
+    assert pending is not None
+    ready = resolve_delivery_upload(
+        tmp_path / "workspace", delivery_id, "up-a", None, confirmed_absent=True
+    )
+    assert ready.status == "ready"

@@ -118,3 +118,19 @@ class LockedDelivery:
             return self.store.resolve_draft(
                 delivery_id, attempt_id, media_id, confirmed_absent=confirmed_absent
             )
+
+    def find_and_reconcile_draft(
+        self, delivery_id: str, title: str, publisher: Publisher
+    ) -> Delivery | None:
+        """草稿提交结果未知时，锁内按标题与封面素材对账；查到唯一匹配才补记。
+
+        查不到返回 None，保持待人工核对；绝不重新提交。
+        """
+        with workspace_lock(self.lock_path):
+            current = self.store.get_delivery(delivery_id)
+            if current is None or current.status != "draft_pending":
+                return None
+            found = publisher.find_draft(title, current.thumb_media_id or "")
+            if not found:
+                return None
+            return self.store.resolve_draft(delivery_id, current.draft_attempt_id or "", found)
