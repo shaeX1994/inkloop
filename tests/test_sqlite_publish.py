@@ -100,20 +100,22 @@ def test_cover_regenerates_when_phrase_changes_or_file_corrupt(
         return out
 
     monkeypatch.setattr("inkloop.core.sqlite_publish.make_cover", fake_cover)
-    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: p.is_file())
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.is_valid_jpeg",
+        lambda p: p.is_file() and p.read_bytes() == b"jpeg",
+    )
 
-    class FailDraft(_Publisher):
-        def add_draft(self, article: dict[str, Any]) -> str:
+    class FailUpload(_Publisher):
+        def upload_image_bytes(self, filename: str, content: bytes) -> str:
             raise DefiniteWriteFailure("rejected", error_code=45009)
 
-    first = publish_delivery(tmp_path / "workspace", delivery_id, FailDraft())
+    # 两次都停在 ready：第一次生成封面，损坏后第二次必须重建
+    first = publish_delivery(tmp_path / "workspace", delivery_id, FailUpload())
     assert first.status == "failed"
     assert made == ["封面短语"]
-    # 封面文件损坏：重建
     cover = tmp_path / "workspace" / "out" / "2026-12-05" / "cover.jpg"
     cover.write_bytes(b"")
-    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: False)
-    second = publish_delivery(tmp_path / "workspace", delivery_id, FailDraft())
+    second = publish_delivery(tmp_path / "workspace", delivery_id, FailUpload())
     assert second.status == "failed"
     assert made == ["封面短语", "封面短语"]
 
@@ -223,6 +225,42 @@ def test_draft_pending_auto_reconciliation(tmp_path: Path, monkeypatch: pytest.M
     still = store2.get_delivery(delivery2)
     assert still is not None
     assert still.status == "draft_pending"
+
+
+def test_uploaded_and_pending_resume_without_local_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """封面已上传或草稿待对账时，本地封面损坏/缺字体不阻断恢复。"""
+    store, delivery_id = _approved(tmp_path)
+
+    def broken_cover(phrase: str, place: str, out: Path, font_path: Path | None = None) -> Path:
+        raise CoverError("找不到中文字体")
+
+    monkeypatch.setattr("inkloop.core.sqlite_publish.make_cover", broken_cover)
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: False)
+    uploaded = store.begin_upload(delivery_id, 0, "up-a")
+    assert uploaded is not None
+    done_upload = store.resolve_upload(delivery_id, "up-a", "thumb")
+    assert done_upload.status == "uploaded"
+    publisher = _Publisher()
+    result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
+    assert result.status == "done"
+    assert publisher.draft_calls == 1
+    final = store.get_delivery(delivery_id)
+    assert final is not None
+    assert final.status == "drafted"
+
+    # draft_pending：无本地封面也能走远端对账
+    store2, delivery2 = _approved(tmp_path / "second")
+    up = store2.begin_upload(delivery2, 0, "up-b")
+    assert up is not None
+    up_done = store2.resolve_upload(delivery2, "up-b", "thumb")
+    assert store2.begin_draft(delivery2, up_done.revision, "dr-b") is not None
+    miss = _Publisher()
+    miss.found = None
+    miss_result = publish_delivery(tmp_path / "second" / "workspace", delivery2, miss)
+    assert miss_result.status == "needs_reconciliation"
+    assert miss.find_calls == 1
 
 
 def test_busy_lock_returns_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

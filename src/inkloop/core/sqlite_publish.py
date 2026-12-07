@@ -1,8 +1,7 @@
 """SQLite 投递编排：封面生成缓存、人工对账、错误分类与本地产物落盘。
 
-远端写入与尝试状态由 LockedDelivery 在跨调用工作区锁内完成；
+远端写入、尝试状态与自动对账都由 LockedDelivery 在跨调用工作区锁内完成；
 本层只做锁外的本地准备（封面、HTML）与失败后的安全诊断，不持久化远端状态。
-自动对账区间由本层持锁，期间旧发送者无法插入新的写入。
 """
 
 from __future__ import annotations
@@ -28,7 +27,8 @@ log = logging.getLogger(__name__)
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
+    # 每次调用独占临时文件：并行准备不会互相移走对方的 .tmp
+    tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
 
@@ -68,7 +68,9 @@ def _prepare_cover(out_dir: Path, article: Article, topic_title: str) -> Path:
     marker = out_dir / "cover.phrase"
     cached_phrase = marker.read_text(encoding="utf-8") if marker.is_file() else None
     if cached_phrase != article.cover_phrase or not is_valid_jpeg(cover):
-        make_cover(article.cover_phrase, topic_place(topic_title), cover)
+        tmp = cover.with_name(f"cover.{uuid4().hex}.jpg")
+        make_cover(article.cover_phrase, topic_place(topic_title), tmp)
+        tmp.replace(cover)
         _atomic_write(marker, article.cover_phrase)
     return cover
 
@@ -93,7 +95,7 @@ def _send_steps(
     delivery_id: str,
     *,
     article: Article,
-    cover: Path,
+    cover: Path | None,
     publisher: Publisher,
     author: str,
 ) -> None:
@@ -107,6 +109,8 @@ def _send_steps(
         _reconcile_pending_draft(locked, delivery_id, article, publisher)
         return
     if current.status == "ready":
+        if cover is None:
+            raise ValueError("封面未准备好，不能开始上传")
         uploaded = locked.upload_cover(delivery_id, current.revision, uuid4().hex, cover, publisher)
         if uploaded is None:
             raise ValueError("封面上传未开始：投递状态已变化")
@@ -118,11 +122,13 @@ def _send_steps(
 
 
 def _prepare_products(
-    out_dir: Path, article: Article, topic_title: str
+    out_dir: Path, article: Article, topic_title: str, *, need_cover: bool
 ) -> tuple[Path | None, str | None]:
-    """落盘 HTML 并准备封面；返回 (封面路径, 错误消息)。"""
+    """落盘 HTML；仅 ready 状态发送前要求有效封面，其余状态不阻断恢复。"""
     content = render_html(article)  # 后续排版器接在这里、微信提交之前
     _atomic_write(out_dir / "article.html", content)
+    if not need_cover:
+        return None, None
     try:
         return _prepare_cover(out_dir, article, topic_title), None
     except CoverError as e:
@@ -160,10 +166,12 @@ def publish_delivery(
     out_dir.mkdir(parents=True, exist_ok=True)
     if delivery.status == "drafted":
         return DailyResult("done", f"已存入草稿箱：《{article.title}》", out_dir)
-    cover, local_error = _prepare_products(out_dir, article, topic_title)
+    cover, local_error = _prepare_products(
+        out_dir, article, topic_title, need_cover=delivery.status == "ready"
+    )
     if local_error is None and publisher is None:
         local_error = "未配置公众号密钥，文章和封面已存在本地"
-    if local_error is not None or cover is None or publisher is None:
+    if local_error is not None or publisher is None:
         return DailyResult("failed", local_error or "本地准备失败", out_dir)
     return _send_and_classify(
         store,
@@ -182,7 +190,7 @@ def _send_and_classify(
     locked: LockedDelivery,
     delivery_id: str,
     article: Article,
-    cover: Path,
+    cover: Path | None,
     *,
     publisher: Publisher,
     author: str,
