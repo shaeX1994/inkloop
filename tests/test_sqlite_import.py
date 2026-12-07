@@ -27,7 +27,10 @@ def _article() -> dict[str, object]:
     }
 
 
-def test_import_preserves_pending_review_and_historic_draft(tmp_path: Path) -> None:
+@pytest.mark.parametrize("topic_marked", [None, True])
+def test_import_preserves_pending_review_and_historic_draft(
+    tmp_path: Path, topic_marked: bool | None
+) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "topics.md").write_text(
@@ -36,11 +39,14 @@ def test_import_preserves_pending_review_and_historic_draft(tmp_path: Path) -> N
         "- [ ] 待审 <!-- inkloop:2026-12-03 -->\n",
         encoding="utf-8",
     )
-    _state(
-        workspace,
-        "2026-12-02",
-        {"topic": "已存稿", "article": _article(), "draft_media_id": "draft-old"},
-    )
+    checkpoint: dict[str, object] = {
+        "topic": "已存稿",
+        "article": _article(),
+        "draft_media_id": "draft-old",
+    }
+    if topic_marked is not None:
+        checkpoint["topic_marked"] = topic_marked
+    _state(workspace, "2026-12-02", checkpoint)
     _state(workspace, "2026-12-03", {"topic": "待审", "article": _article()})
 
     result = import_legacy_workspace(workspace)
@@ -123,6 +129,10 @@ def test_retry_preserves_original_import_counts_after_new_business_topic(tmp_pat
 
 def test_drafted_import_uses_reviewed_article(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [x] 选题 <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8"
+    )
     initial = _article()
     reviewed = {**initial, "title": "审定标题"}
     _state(
@@ -134,6 +144,7 @@ def test_drafted_import_uses_reviewed_article(tmp_path: Path) -> None:
             "approved_article": reviewed,
             "review_approved": True,
             "draft_media_id": "draft-old",
+            "topic_marked": True,
         },
     )
 
@@ -222,6 +233,124 @@ def test_import_rejects_unbound_approval_without_partial_write(tmp_path: Path) -
         import_legacy_workspace(workspace)
     with sqlite3.connect(SqliteState(workspace).path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 0
+
+
+def test_draft_recorded_before_writeoff_is_rejected(tmp_path: Path) -> None:
+    """旧流程记录草稿 ID 后、核销选题前退出的检查点不能当作完整交接。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [ ] 已存稿 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8"
+    )
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "已存稿", "article": _article(), "draft_media_id": "draft-old"},
+    )
+
+    with pytest.raises(ValueError, match="核销"):
+        import_legacy_workspace(workspace)
+    with sqlite3.connect(SqliteState(workspace).path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM legacy_drafts").fetchone()[0] == 0
+
+
+def test_draft_with_marked_flag_but_unchecked_topic_is_rejected(tmp_path: Path) -> None:
+    """检查点自称已核销但选题文件未打勾：两份源数据不一致，拒绝导入。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [ ] 已存稿 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8"
+    )
+    _state(
+        workspace,
+        "2026-12-02",
+        {
+            "topic": "已存稿",
+            "article": _article(),
+            "draft_media_id": "draft-old",
+            "topic_marked": True,
+        },
+    )
+
+    with pytest.raises(ValueError, match="核销"):
+        import_legacy_workspace(workspace)
+    with sqlite3.connect(SqliteState(workspace).path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("pending", ["upload_pending", "draft_pending"])
+def test_pending_delivery_checkpoint_is_rejected(tmp_path: Path, pending: str) -> None:
+    workspace = tmp_path / "workspace"
+    _state(workspace, "2026-12-02", {"topic": "选题", "article": _article(), pending: True})
+
+    with pytest.raises(ValueError, match="待投递"):
+        import_legacy_workspace(workspace)
+    with sqlite3.connect(SqliteState(workspace).path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("pending", ["upload_pending", "draft_pending"])
+def test_pending_flag_overrides_draft_id(tmp_path: Path, pending: str) -> None:
+    """结果未知的写入即使留有草稿 ID 且选题已打勾，也不能当作完成。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [x] 已存稿 <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8"
+    )
+    _state(
+        workspace,
+        "2026-12-02",
+        {
+            "topic": "已存稿",
+            "article": _article(),
+            "draft_media_id": "draft-old",
+            "topic_marked": True,
+            pending: True,
+        },
+    )
+
+    with pytest.raises(ValueError, match="待投递"):
+        import_legacy_workspace(workspace)
+    with sqlite3.connect(SqliteState(workspace).path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM legacy_drafts").fetchone()[0] == 0
+
+
+def test_idempotent_rerun_rechecks_previously_imported_drafts(tmp_path: Path) -> None:
+    """旧版本把未核销草稿导入为已完成后，升级重跑必须发现并要求对账。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text(
+        "- [x] 已存稿 <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8"
+    )
+    _state(
+        workspace,
+        "2026-12-02",
+        {
+            "topic": "已存稿",
+            "article": _article(),
+            "draft_media_id": "draft-old",
+            "topic_marked": True,
+        },
+    )
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    # 模拟旧版本导入的不完整交接：检查点带待对账标记但任务已 drafted
+    checkpoint = {
+        "topic": "已存稿",
+        "article": _article(),
+        "draft_media_id": "draft-old",
+        "topic_marked": True,
+        "draft_pending": True,
+    }
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE legacy_checkpoints SET state_json = ? WHERE day = '2026-12-02'",
+            (json.dumps(checkpoint, ensure_ascii=False, sort_keys=True),),
+        )
+
+    with pytest.raises(ValueError, match="核销"):
+        import_legacy_workspace(workspace)
 
 
 def test_import_cli_reports_failure_without_personal_content(
