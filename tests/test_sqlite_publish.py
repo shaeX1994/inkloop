@@ -308,9 +308,17 @@ def test_retry_isolates_failures_and_orders_by_day(
     assert len(calls) == 2
 
 
-def test_publish_rejects_mismatched_account(tmp_path: Path) -> None:
+def test_publish_rejects_mismatched_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """发布器账号与批准绑定不一致时拒绝，不把旧批准稿发到新账号。"""
     store, delivery_id = _approved(tmp_path)
+    # 隔离思源宋体依赖（CI 无字体），让流程到达真实账号校验
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: True)
 
     class OtherAccount(_Publisher):
         account_id = "other-account"

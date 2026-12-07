@@ -51,10 +51,16 @@ def approve_review_sqlite(
         if approved is not None and existing_delivery is None:
             if approved.account_id != account_id:
                 raise ValueError("目标公众号账号已变化，须对新账号重新人工批准")
+            approved_version = store.get_version(approved.version_id)
+            # 用户可能在崩溃后改稿再提交：内容不同须明确拒绝，保留用户文件，不静默发旧稿
+            if approved_version is not None and _payload(approved_version.article) != _payload(
+                article
+            ):
+                raise ValueError("本次稿件与已批准版本不一致，请重新走审稿批准流程")
+            # 先写 canonical 再建投递：只要投递存在，本地文件就与批准版本一致
+            if approved_version is not None:
+                _save_approved_article(workspace, day, approved_version.article)
             prepared = store.prepare_delivery(uuid4().hex, approved.id, approved.account_id)
-            version = store.get_version(approved.version_id)
-            if version is not None:
-                _save_approved_article(workspace, day, version.article)
             return prepared.id, task.day
 
         version = store.latest_version(task.id)
@@ -89,8 +95,9 @@ def approve_review_sqlite(
         if version is None:
             raise ValueError("送审后缺少稿件版本，请重跑")
         review = store.record_review(uuid4().hex, version.id, "approved", account_id)
-        prepared = store.prepare_delivery(uuid4().hex, review.id, account_id)
+        # 先写 canonical 再建投递：只要投递存在，本地文件就与批准版本一致
         _save_approved_article(workspace, day, article)
+        prepared = store.prepare_delivery(uuid4().hex, review.id, account_id)
         return prepared.id, task.day
 
 

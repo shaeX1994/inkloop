@@ -708,6 +708,17 @@ class SqliteState:
                 (task_id, json.dumps(data, ensure_ascii=False, sort_keys=True)),
             )
 
+    def legacy_checkpoint_for_day(self, day: str) -> dict[str, Any]:
+        """迁移导入的旧写作检查点；运行入口首次恢复时接续，避免重新生成初稿。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT state_json FROM legacy_checkpoints WHERE day = ?", (day,)
+            ).fetchone()
+        data = json.loads(row["state_json"]) if row else {}
+        if not isinstance(data, dict):
+            raise ValueError("旧检查点必须是 JSON 对象")  # noqa: TRY004 - 无效数据统一报告
+        return data
+
     def pending_review_count(self) -> int:
         """待人工审稿的任务数；用于积压上限判断。"""
         with closing(self._connect()) as conn:

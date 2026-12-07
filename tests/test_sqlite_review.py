@@ -161,6 +161,23 @@ def test_crash_after_approval_resumes_delivery(tmp_path: Path) -> None:
     assert resumed.account_id == "wx-account"
 
 
+def test_crash_resume_rejects_changed_article(tmp_path: Path) -> None:
+    """崩溃后用户改稿再提交：补建分支须拒绝不同内容，保留用户文件。"""
+    import sqlite3
+
+    store = _awaiting(tmp_path)
+    delivery_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DELETE FROM deliveries WHERE id = ?", (delivery_id,))
+    with pytest.raises(ValueError, match="不一致"):
+        approve_review_sqlite(
+            tmp_path / "workspace", "2026-12-05", _article("用户改过的稿"), "wx-account"
+        )
+    assert store.delivery_for_task(store.get_task_by_day("2026-12-05").id) is None  # type: ignore[union-attr]
+
+
 def test_revising_same_content_can_be_approved(tmp_path: Path) -> None:
     """revising 任务提交与当前版本相同的内容时，先回到待审再批准。"""
     store = _awaiting(tmp_path)
