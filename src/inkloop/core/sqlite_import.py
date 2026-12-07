@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import zipfile
 from contextlib import closing
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ class ImportResult:
     topics: int
     tasks: int
     already_imported: bool
+    rebuilt: bool = False
 
 
 def _topics(raw: bytes) -> list[_Topic]:
@@ -148,53 +150,125 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
             if conn.execute("SELECT 1 FROM topics LIMIT 1").fetchone() is not None:
                 raise ValueError("SQLite 已有选题，不能覆盖现有业务状态")
 
-            linked = _link_topics(topics, states)
-
-            for topic in topics:
-                revision = 0 if topic.status == "pending" else 1
-                conn.execute(
-                    "INSERT INTO topics(id, title, source, status, revision) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (topic.id, topic.title, "legacy", topic.status, revision),
-                )
-            for day, state in states.items():
-                topic = linked[day]
-                conn.execute(
-                    "INSERT INTO tasks(id, day, topic_id, status) VALUES (?, ?, ?, ?)",
-                    (f"legacy-task-{day}", day, topic.id, topic.status),
-                )
-                conn.execute(
-                    "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
-                    (day, json.dumps(state, ensure_ascii=False, sort_keys=True)),
-                )
-                article_data = (
-                    state.get("approved_article")
-                    or state.get("article")
-                    or (state.get("best") if state.get("phase") == "complete" else None)
-                    or state.get("candidate")
-                )
-                if article_data:
-                    if not isinstance(article_data, dict):
-                        raise ValueError("旧稿件结构无效")
-                    article = Article.from_dict(article_data)
-                    conn.execute(
-                        "INSERT INTO article_versions(id, task_id, number, article_json) "
-                        "VALUES (?, ?, 1, ?)",
-                        (
-                            f"legacy-version-{day}",
-                            f"legacy-task-{day}",
-                            json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True),
-                        ),
-                    )
-                if topic.status == "drafted":
-                    conn.execute(
-                        "INSERT INTO legacy_drafts(day, draft_media_id, thumb_media_id) "
-                        "VALUES (?, ?, ?)",
-                        (day, state["draft_media_id"], state.get("thumb_media_id")),
-                    )
+            _insert_legacy(conn, topics, states)
             conn.execute(
                 "INSERT INTO legacy_migrations(id, backup_name, topics_count, tasks_count) "
                 "VALUES ('v1', ?, ?, ?)",
                 (backup.name, len(topics), len(states)),
             )
     return ImportResult(backup, len(topics), len(states), False)
+
+
+def _insert_legacy(
+    conn: sqlite3.Connection,
+    topics: list[_Topic],
+    states: dict[str, dict[str, Any]],
+) -> None:
+    """在同一事务内写入旧数据行；迁移标记由首次导入与重建各自维护。"""
+    linked = _link_topics(topics, states)
+
+    for topic in topics:
+        revision = 0 if topic.status == "pending" else 1
+        conn.execute(
+            "INSERT INTO topics(id, title, source, status, revision) VALUES (?, ?, ?, ?, ?)",
+            (topic.id, topic.title, "legacy", topic.status, revision),
+        )
+    for day, state in states.items():
+        topic = linked[day]
+        conn.execute(
+            "INSERT INTO tasks(id, day, topic_id, status) VALUES (?, ?, ?, ?)",
+            (f"legacy-task-{day}", day, topic.id, topic.status),
+        )
+        conn.execute(
+            "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
+            (day, json.dumps(state, ensure_ascii=False, sort_keys=True)),
+        )
+        article_data = (
+            state.get("approved_article")
+            or state.get("article")
+            or (state.get("best") if state.get("phase") == "complete" else None)
+            or state.get("candidate")
+        )
+        if article_data:
+            if not isinstance(article_data, dict):
+                raise ValueError("旧稿件结构无效")
+            article = Article.from_dict(article_data)
+            conn.execute(
+                "INSERT INTO article_versions(id, task_id, number, article_json) "
+                "VALUES (?, ?, 1, ?)",
+                (
+                    f"legacy-version-{day}",
+                    f"legacy-task-{day}",
+                    json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True),
+                ),
+            )
+        if topic.status == "drafted":
+            conn.execute(
+                "INSERT INTO legacy_drafts(day, draft_media_id, thumb_media_id) VALUES (?, ?, ?)",
+                (day, state["draft_media_id"], state.get("thumb_media_id")),
+            )
+
+
+def rebuild_legacy_import(workspace: Path) -> ImportResult:
+    """旧 JSON 在上次导入后又有写入时，显式重建 SQLite 中的迁移副本。
+
+    前提：旧发送者已退出（工作区锁空闲）、SQLite 尚无迁移后新增的业务记录。
+    只删除并重建 legacy-* 迁移行；任何冲突使整笔重建回滚，原库保持不变。
+    """
+    backup = create_legacy_backup(workspace)
+    out_dir = workspace / "out"
+    store = SqliteState(workspace)
+    store.initialize()
+    with workspace_lock(out_dir / ".daily.lock"):
+        snapshot = _snapshot(workspace, workspace.resolve(), out_dir)
+        with zipfile.ZipFile(backup) as archive:
+            if archive.namelist() != list(snapshot) or any(
+                archive.read(name) != data for name, data in snapshot.items()
+            ):
+                raise ValueError("旧数据在备份后发生变化，请重试迁移")
+        topics = _topics(snapshot.get("topics.md", b""))
+        states = _states(snapshot)
+        with closing(store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                "SELECT backup_name, topics_count, tasks_count "
+                "FROM legacy_migrations WHERE id = 'v1'"
+            ).fetchone()
+            if previous is None:
+                raise ValueError("尚未导入旧数据，请先执行 migrate-import")
+            if previous["backup_name"] == backup.name:
+                return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
+            if (
+                conn.execute("SELECT 1 FROM topics WHERE id NOT LIKE 'legacy-%' LIMIT 1").fetchone()
+                is not None
+            ):
+                raise ValueError("SQLite 已有迁移后的新业务选题，不能重建覆盖")
+            if (
+                conn.execute("SELECT 1 FROM tasks WHERE id NOT LIKE 'legacy-%' LIMIT 1").fetchone()
+                is not None
+            ):
+                raise ValueError("SQLite 已有迁移后的新业务任务，不能重建覆盖")
+            # 迁移行不进入审稿与投递；出现引用即说明有人为改动，拒绝重建。
+            for table, column in (
+                ("reviews", "version_id"),
+                ("article_versions", "task_id"),
+            ):
+                if (
+                    conn.execute(
+                        f"SELECT 1 FROM {table} WHERE {column} LIKE 'legacy-%' LIMIT 1"  # noqa: S608 - 表名与列名来自固定白名单
+                    ).fetchone()
+                    is not None
+                ):
+                    raise ValueError("迁移数据已被审稿或投递引用，不能重建覆盖")
+            conn.execute("DELETE FROM legacy_drafts")
+            conn.execute("DELETE FROM legacy_checkpoints")
+            conn.execute("DELETE FROM article_versions WHERE task_id LIKE 'legacy-%'")
+            conn.execute("DELETE FROM tasks WHERE id LIKE 'legacy-%'")
+            conn.execute("DELETE FROM topics WHERE id LIKE 'legacy-%'")
+            _insert_legacy(conn, topics, states)
+            conn.execute(
+                "UPDATE legacy_migrations SET backup_name = ?, topics_count = ?, tasks_count = ? "
+                "WHERE id = 'v1'",
+                (backup.name, len(topics), len(states)),
+            )
+    return ImportResult(backup, len(topics), len(states), False, rebuilt=True)

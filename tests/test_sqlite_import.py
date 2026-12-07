@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from inkloop import cli
-from inkloop.core.sqlite_import import import_legacy_workspace
+from inkloop.core.sqlite_import import import_legacy_workspace, rebuild_legacy_import
 from inkloop.core.sqlite_state import SqliteState
 
 
@@ -314,3 +314,123 @@ def test_import_cli_reports_counts(
 
     assert cli.main(["migrate-import"]) == 0
     assert "1 个选题、0 个任务" in capsys.readouterr().out
+
+
+def test_rebuild_replaces_stale_copy_after_legacy_writes(tmp_path: Path) -> None:
+    """旧 JSON 在导入后继续写入：显式重建用新快照替换迁移副本。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 第一篇\n", encoding="utf-8")
+    first = import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+
+    topics.write_text("- [ ] 第一篇\n- [ ] 第二篇\n", encoding="utf-8")
+    _state(workspace, "2026-12-03", {"topic": "第二篇", "article": _article()})
+    with pytest.raises(ValueError, match="已迁移"):
+        import_legacy_workspace(workspace)
+
+    result = rebuild_legacy_import(workspace)
+    assert (result.topics, result.tasks, result.rebuilt) == (2, 1, True)
+    assert store.get_topic("legacy-topic-2").title == "第二篇"
+    assert store.get_task("legacy-task-2026-12-03").status == "awaiting_review"
+    # 重建后重复执行幂等，且旧备份保留供回退
+    retry = rebuild_legacy_import(workspace)
+    assert (retry.topics, retry.tasks, retry.already_imported) == (2, 1, True)
+    assert first.backup.exists()
+    assert result.backup.exists()
+    assert import_legacy_workspace(workspace).already_imported is True
+
+
+def test_rebuild_requires_previous_import(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] 第一篇\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="尚未导入"):
+        rebuild_legacy_import(workspace)
+
+
+def test_rebuild_refuses_when_new_business_rows_exist(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 第一篇\n", encoding="utf-8")
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    store.create_topic("new-topic", "迁移后的新选题")
+    topics.write_text("- [ ] 第一篇\n- [ ] 第二篇\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="新业务"):
+        rebuild_legacy_import(workspace)
+    assert store.get_topic("legacy-topic-1").title == "第一篇"
+    assert store.get_topic("new-topic") is not None
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0] == 2
+
+
+def test_rebuild_refuses_when_legacy_rows_are_referenced(tmp_path: Path) -> None:
+    """迁移行被人为接入审稿后不能重建覆盖。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 第一篇 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8")
+    _state(workspace, "2026-12-02", {"topic": "第一篇", "article": _article()})
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    store.record_review("manual-review", "legacy-version-2026-12-02", "rejected", "account")
+    topics.write_text("- [ ] 第一篇 <!-- inkloop:2026-12-02 -->\n- [ ] 第二篇\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="引用"):
+        rebuild_legacy_import(workspace)
+    assert store.get_review("manual-review") is not None
+    assert store.get_topic("legacy-topic-1").title == "第一篇"
+
+
+def test_rebuild_is_atomic_on_invalid_new_snapshot(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 第一篇\n", encoding="utf-8")
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    topics.write_text("- [ ] 第一篇\n", encoding="utf-8")
+    _state(workspace, "2026-12-03", {"topic": "第二篇", "review_approved": True})
+
+    with pytest.raises(ValueError, match="待投递"):
+        rebuild_legacy_import(workspace)
+    assert store.get_topic("legacy-topic-1").title == "第一篇"
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+
+
+def test_rebuild_cli_reports_failure_without_personal_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "topics.md").write_text("- [ ] personal-title\n", encoding="utf-8")
+    monkeypatch.setenv("INKLOOP_WORKSPACE", str(workspace))
+
+    assert cli.main(["migrate-rebuild"]) == 1
+    output = capsys.readouterr()
+    assert "旧数据重建失败" in output.out
+    assert "personal-title" not in output.out + output.err
+
+
+def test_rebuild_cli_reports_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 第一篇\n", encoding="utf-8")
+    monkeypatch.setenv("INKLOOP_WORKSPACE", str(workspace))
+    assert cli.main(["migrate-import"]) == 0
+    capsys.readouterr()
+    topics.write_text("- [ ] 第一篇\n- [ ] 第二篇\n", encoding="utf-8")
+
+    assert cli.main(["migrate-rebuild"]) == 0
+    assert "已重建迁移副本：2 个选题、0 个任务" in capsys.readouterr().out
+    assert cli.main(["migrate-rebuild"]) == 0
+    assert "无需重建" in capsys.readouterr().out
