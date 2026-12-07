@@ -351,6 +351,9 @@ def test_idempotent_rerun_rechecks_previously_imported_drafts(tmp_path: Path) ->
 
     with pytest.raises(ValueError, match="核销"):
         import_legacy_workspace(workspace)
+    # 同快照的重建入口也必须复核，不能报“无需重建”掩盖待对账记录
+    with pytest.raises(ValueError, match="核销"):
+        rebuild_legacy_import(workspace)
 
 
 def test_import_cli_reports_failure_without_personal_content(
@@ -429,6 +432,58 @@ def test_rebuild_replaces_imported_article_versions(tmp_path: Path) -> None:
     version = store.get_version("legacy-version-2026-12-02")
     assert version is not None
     assert version.article.title == "改后标题"
+
+
+def _simulate_pre_ownership_import(store: SqliteState) -> None:
+    """模拟旧版导入：有迁移标记但没有归属与基线记录。"""
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DELETE FROM legacy_rows")
+        conn.execute("DELETE FROM legacy_baseline")
+
+
+def test_rebuild_upgrades_pre_ownership_database_from_original_backup(tmp_path: Path) -> None:
+    """旧版导入的库按原备份核验后补登归属，源变化时可正常重建。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 第一篇 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8")
+    _state(workspace, "2026-12-02", {"topic": "第一篇", "article": _article()})
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    _simulate_pre_ownership_import(store)
+
+    topics.write_text("- [ ] 第一篇改题 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8")
+    _state(workspace, "2026-12-02", {"topic": "第一篇改题", "article": _article()})
+    result = rebuild_legacy_import(workspace)
+    assert result.rebuilt is True
+    assert store.get_topic("legacy-topic-1").title == "第一篇改题"
+    # 升级后的重建再次执行走正常归属守卫，幂等返回
+    assert rebuild_legacy_import(workspace).already_imported is True
+
+
+def test_upgrade_refuses_business_rows_and_modifications(tmp_path: Path) -> None:
+    """旧库升级不凭前缀：新增业务行或业务修改都拒绝，且不改库内数据。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 第一篇\n", encoding="utf-8")
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    _simulate_pre_ownership_import(store)
+    store.create_topic("legacy-custom", "调用方自建选题")
+    topics.write_text("- [ ] 第一篇\n- [ ] 第二篇\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="不一致"):
+        rebuild_legacy_import(workspace)
+    assert store.get_topic("legacy-custom") is not None
+    assert store.get_topic("legacy-topic-1").title == "第一篇"
+
+    # 业务修改（废弃待写选题）同样拒绝升级
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DELETE FROM topics WHERE id = 'legacy-custom'")
+    assert store.discard_pending("legacy-topic-1", 0) is not None
+    with pytest.raises(ValueError, match="不一致"):
+        rebuild_legacy_import(workspace)
+    assert store.get_topic("legacy-topic-1").status == "discarded"
 
 
 def test_rebuild_preserves_caller_owned_legacy_prefixed_rows(tmp_path: Path) -> None:

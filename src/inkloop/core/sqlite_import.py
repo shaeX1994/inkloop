@@ -271,6 +271,71 @@ def _guard_unchanged_baseline(
                 raise ValueError("迁移数据已被业务操作修改，不能重建覆盖")
 
 
+_BACKUP_NAME = re.compile(r"^legacy-v1-[0-9a-f]{64}\.zip$")
+
+
+def _backfill_ownership(conn: sqlite3.Connection, workspace: Path, backup_name: str) -> None:
+    """旧版导入没有归属记录：按原迁移备份的内容核验后补登，不凭 ID 前缀。
+
+    库内行必须与备份推导出的迁移行完全一致（含内容）；任何新增业务行或
+    业务修改都拒绝升级，保持拒绝重建的保守语义。
+    """
+    if conn.execute("SELECT 1 FROM legacy_rows LIMIT 1").fetchone() is not None:
+        return
+    if not _BACKUP_NAME.match(backup_name):
+        raise ValueError("迁移备份名无效，不能核验归属")
+    backup_path = workspace / "migration" / backup_name
+    resolved = backup_path.resolve()
+    if not resolved.is_relative_to(workspace.resolve()) or not resolved.is_file():
+        raise ValueError("原迁移备份缺失或路径异常，不能核验归属")
+    with zipfile.ZipFile(resolved) as archive:
+        snapshot = {name: archive.read(name) for name in archive.namelist()}
+    topics = _topics(snapshot.get("topics.md", b""))
+    states = _states(snapshot)
+    linked = _link_topics(topics, states)
+    expected: dict[str, dict[str, tuple[Any, ...]]] = {
+        "topics": {},
+        "tasks": {},
+        "article_versions": {},
+    }
+    for topic in topics:
+        revision = 0 if topic.status == "pending" else 1
+        expected["topics"][topic.id] = (topic.title, "legacy", topic.status, revision)
+    for day, state in states.items():
+        topic = linked[day]
+        expected["tasks"][f"legacy-task-{day}"] = (day, topic.id, topic.status, 0)
+        article_data = (
+            state.get("approved_article")
+            or state.get("article")
+            or (state.get("best") if state.get("phase") == "complete" else None)
+            or state.get("candidate")
+        )
+        if article_data:
+            if not isinstance(article_data, dict):
+                raise ValueError("原迁移备份中的稿件结构无效")
+            payload = json.dumps(
+                Article.from_dict(article_data).to_dict(), ensure_ascii=False, sort_keys=True
+            )
+            expected["article_versions"][f"legacy-version-{day}"] = (
+                f"legacy-task-{day}",
+                1,
+                payload,
+            )
+    for table, columns in (
+        ("topics", "title, source, status, revision"),
+        ("tasks", "day, topic_id, status, revision"),
+        ("article_versions", "task_id, number, article_json"),
+    ):
+        rows = conn.execute(f"SELECT id, {columns} FROM {table}").fetchall()  # noqa: S608 - 表名与列名来自固定白名单
+        if {row["id"]: tuple(row)[1:] for row in rows} != expected[table]:
+            raise ValueError("库内数据与原迁移备份不一致，须先人工核对再重建")
+    for table, kind in (("topics", "topic"), ("tasks", "task")):
+        for row_id, values in expected[table].items():
+            _record_legacy_row(conn, kind, row_id, values[-2], values[-1])
+    for row_id in expected["article_versions"]:
+        conn.execute("INSERT INTO legacy_rows(kind, row_id) VALUES ('version', ?)", (row_id,))
+
+
 def _delete_owned(conn: sqlite3.Connection, table: str, ids: list[str]) -> None:
     for row_id in ids:
         conn.execute(
@@ -307,7 +372,9 @@ def rebuild_legacy_import(workspace: Path) -> ImportResult:
             if previous is None:
                 raise ValueError("尚未导入旧数据，请先执行 migrate-import")
             if previous["backup_name"] == backup.name:
+                _recheck_imported_drafts(conn)
                 return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
+            _backfill_ownership(conn, workspace, previous["backup_name"])
             owned_topics = _owned_ids(conn, "topic")
             owned_tasks = _owned_ids(conn, "task")
             owned_versions = _owned_ids(conn, "version")

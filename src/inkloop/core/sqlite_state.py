@@ -280,8 +280,13 @@ class SqliteState:
         account_id: str,
         *,
         feedback: str = "",
+        expected_article_json: str | None = None,
     ) -> Review:
-        """审稿决定、选题和任务状态在同一事务提交。"""
+        """审稿决定、选题和任务状态在同一事务提交。
+
+        expected_article_json 是审阅者实际读到的稿件内容（规范化 JSON）；
+        提供时必须与库内当前内容一致，防止版本内容被替换后陈旧批准生效。
+        """
         if not review_id.strip() or not account_id.strip():
             raise ValueError("审稿 ID 和目标账号不能为空")
         if decision not in {"approved", "rejected"}:
@@ -300,6 +305,15 @@ class SqliteState:
             ).fetchone()
             if version is None:
                 raise ValueError("稿件版本不存在")
+            if expected_article_json is not None:
+                try:
+                    expected = json.dumps(
+                        json.loads(expected_article_json), ensure_ascii=False, sort_keys=True
+                    )
+                except (TypeError, ValueError):
+                    raise ValueError("审阅稿件内容不是合法 JSON") from None
+                if expected != version["article_json"]:
+                    raise ValueError("稿件内容与审阅时不一致，须重新审阅")
             latest = conn.execute(
                 "SELECT MAX(number) FROM article_versions WHERE task_id = ?",
                 (version["task_id"],),
