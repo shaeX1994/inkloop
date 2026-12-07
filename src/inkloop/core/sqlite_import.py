@@ -321,14 +321,24 @@ def _backfill_ownership(conn: sqlite3.Connection, workspace: Path, backup_name: 
                 1,
                 payload,
             )
-    for table, columns in (
-        ("topics", "title, source, status, revision"),
-        ("tasks", "day, topic_id, status, revision"),
-        ("article_versions", "task_id, number, article_json"),
-    ):
-        rows = conn.execute(f"SELECT id, {columns} FROM {table}").fetchall()  # noqa: S608 - 表名与列名来自固定白名单
-        if {row["id"]: tuple(row)[1:] for row in rows} != expected[table]:
-            raise ValueError("库内数据与原迁移备份不一致，须先人工核对再重建")
+    actual = {
+        "topics": {
+            row["id"]: (row["title"], row["source"], row["status"], row["revision"])
+            for row in conn.execute("SELECT id, title, source, status, revision FROM topics")
+        },
+        "tasks": {
+            row["id"]: (row["day"], row["topic_id"], row["status"], row["revision"])
+            for row in conn.execute("SELECT id, day, topic_id, status, revision FROM tasks")
+        },
+        "article_versions": {
+            row["id"]: (row["task_id"], row["number"], row["article_json"])
+            for row in conn.execute(
+                "SELECT id, task_id, number, article_json FROM article_versions"
+            )
+        },
+    }
+    if actual != expected:
+        raise ValueError("库内数据与原迁移备份不一致，须先人工核对再重建")
     for table, kind in (("topics", "topic"), ("tasks", "task")):
         for row_id, values in expected[table].items():
             _record_legacy_row(conn, kind, row_id, values[-2], values[-1])
