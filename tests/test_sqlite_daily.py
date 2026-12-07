@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from inkloop.core.article import DIMENSIONS, LLMError
+from inkloop.core.article import DIMENSIONS, LLMError, parse_article
 from inkloop.core.daily import workspace_lock
 from inkloop.core.sqlite_daily import run_daily_sqlite
 from inkloop.core.sqlite_state import SqliteState
@@ -206,3 +206,64 @@ def test_revising_task_not_rewritten_by_daily(tmp_path: Path) -> None:
     assert again.status == "no_topic"
     assert writer.calls == 0
     assert store.get_task_by_day("2026-12-02").status == "revising"
+
+
+def test_rerun_updates_unedited_auto_article_to_better_draft(tmp_path: Path) -> None:
+    """未被人工修改的自动稿，重跑评审成功后文件与数据库都收敛到更好的 B。"""
+    raw_a = RAW.replace("芒市人为什么爱吃苦？", "A稿标题")
+    raw_b = RAW.replace("芒市人为什么爱吃苦？", "B稿标题")
+
+    class TwoVersionWriter(FakeWriter):
+        def generate(self, prompt: str) -> str:
+            self.calls += 1
+            return raw_a if self.calls == 1 else raw_b
+
+    class LowThenFailJudge(FakeJudge):
+        def __init__(self) -> None:
+            super().__init__([3])
+            self.round = 0
+
+        def judge(self, system: str, user: str) -> dict[str, Any]:
+            self.round += 1
+            if self.round == 1:
+                fb = _fb(3)
+                fb["must_fix"] = ["必须改开头"]
+                return fb
+            raise LLMError("评审服务不可用")
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    writer = TwoVersionWriter()
+    first = _run(tmp_path / "workspace", writer=writer, judge=LowThenFailJudge())
+    assert first.status == "failed"
+    article_file = tmp_path / "workspace" / "out" / "2026-12-02" / "article.md"
+    assert "A稿标题" in article_file.read_text(encoding="utf-8")
+    again = _run(tmp_path / "workspace", writer=writer, judge=FakeJudge([5]))
+    assert again.status == "awaiting_review"
+    assert "B稿标题" in article_file.read_text(encoding="utf-8")
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    version = store.latest_version(task.id)
+    assert version is not None
+    assert version.article.title == parse_article(raw_b).title
+
+
+def test_daily_resumes_imported_legacy_checkpoint(tmp_path: Path) -> None:
+    """迁移导入的旧写作进度被接续，不重新生成初稿。"""
+    import json
+    import sqlite3
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-02")
+    assert task is not None
+    legacy = {"candidate": parse_article(RAW).to_dict(), "round": 0, "phase": "judge"}
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
+            ("2026-12-02", json.dumps(legacy, ensure_ascii=False)),
+        )
+    writer = FakeWriter()
+    result = _run(tmp_path / "workspace", writer=writer)
+    assert result.status == "awaiting_review"
+    assert writer.calls == 0

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,23 @@ def _atomic_write(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
+
+
+def _write_auto_article(out_dir: Path, text: str) -> None:
+    """落盘自动稿；仅当文件未被人工修改时更新，保护人工修订。
+
+    .article.auto 标记记录上次自动落盘的内容：当前 article.md 不存在或与标记
+    一致时视为未人工编辑，可更新为最新自动稿；不一致说明人工改过，保留。
+    """
+    article_file = out_dir / "article.md"
+    marker = out_dir / ".article.auto"
+    last_auto = marker.read_text(encoding="utf-8") if marker.is_file() else None
+    if article_file.exists():
+        current = article_file.read_text(encoding="utf-8")
+        if current != last_auto:
+            return  # 人工修改过，保留
+    _atomic_write(article_file, text)
+    _atomic_write(marker, text)
 
 
 def _finished_result(store: SqliteState, task: Task, out_dir: Path) -> DailyResult:
@@ -50,13 +68,32 @@ def _run_task(
 ) -> DailyResult:
     out_dir = workspace / "out" / task.day
     out_dir.mkdir(parents=True, exist_ok=True)
-    article_file = out_dir / "article.md"
     if task.status != "writing":
         return _finished_result(store, task, out_dir)
     topic = store.get_topic(task.topic_id)
     if topic is None:
         return DailyResult("failed", "任务缺少对应选题", out_dir)
     checkpoint = store.get_writing_checkpoint(task.id)
+    if not checkpoint:
+        # 迁移导入的旧任务可能已有写作进度（legacy_checkpoints）：接续而非重新生成初稿
+        legacy = store.legacy_checkpoint_for_day(task.day)
+        resumed: dict[str, Any] = {
+            key: legacy[key]
+            for key in (
+                "candidate",
+                "best",
+                "score",
+                "round",
+                "round_limit",
+                "phase",
+                "feedback",
+                "review_history",
+            )
+            if key in legacy
+        }
+        if resumed:
+            store.save_writing_checkpoint(task.id, resumed)
+            checkpoint = resumed
     if not checkpoint:
         pending = store.pending_review_count()
         if pending >= max_pending_review:
@@ -74,10 +111,8 @@ def _run_task(
     )
     if not draft.reviewed:
         if draft.rounds > 0:
-            # 已存在的 article.md 可能是人工修订稿，重跑不得覆盖
-            if not article_file.exists():
-                _atomic_write(article_file, draft.article.to_text())
-            message = "自动稿未达到交付边界；人工修订 article.md 后经审稿命令显式批准"
+            _write_auto_article(out_dir, draft.article.to_text())
+            message = "自动稿未达到交付边界；可人工修订 article.md 后运行 review-approve 显式批准"
         else:
             message = "评审未完成，稿件进度已保存，下次重跑只补评审"
         return DailyResult("failed", message, out_dir)
@@ -87,8 +122,7 @@ def _run_task(
     updated = store.transition(task.id, task.revision, "awaiting_review")
     if updated is None:
         return DailyResult("failed", "任务状态已变化，请重跑", out_dir)
-    if not article_file.exists():
-        _atomic_write(article_file, draft.article.to_text())
+    _write_auto_article(out_dir, draft.article.to_text())
     log.info("待审稿：《%s》 均分 %.2f", draft.article.title, draft.score)
     return DailyResult("awaiting_review", f"待人工审稿：《{draft.article.title}》", out_dir)
 
