@@ -597,7 +597,7 @@ class SqliteState:
                 return _task(existing)
             topic = conn.execute(
                 "SELECT id FROM topics WHERE status = 'pending' "
-                "ORDER BY priority DESC, rowid LIMIT 1"
+                "ORDER BY priority DESC, created_seq ASC LIMIT 1"
             ).fetchone()
             if topic is None:
                 return None

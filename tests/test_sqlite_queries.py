@@ -137,6 +137,15 @@ def test_pending_order_survives_vacuum(tmp_path: Path) -> None:
     claimed = store.claim_next("2026-12-05")
     assert claimed is not None
     assert claimed.topic_id == "zebra"
+    # 领取与预览必须使用同一排序键：VACUUM 后继续领取仍按创建顺序
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("VACUUM")
+    nxt = store.next_pending_topic()
+    assert nxt is not None
+    assert nxt.id == "alpha"
+    second = store.claim_next("2026-12-06")
+    assert second is not None
+    assert second.topic_id == nxt.id
 
 
 def test_initialize_backfills_creation_order_for_legacy_database(tmp_path: Path) -> None:
