@@ -1,0 +1,182 @@
+"""SQLite 每日写作：领取、待审落库、断点恢复、积压与逐篇隔离。"""
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from inkloop.core.article import DIMENSIONS, LLMError
+from inkloop.core.daily import workspace_lock
+from inkloop.core.sqlite_daily import run_daily_sqlite
+from inkloop.core.sqlite_state import SqliteState
+
+BODY = "\n\n".join(["## 一碗撒撇", "我在芒市的早市上吃到撒撇。" * 80, "这是推测。" * 30])
+RAW = f"""【标题】芒市人为什么爱吃苦？
+【封面短语】芒市的苦
+【摘要】从一碗撒撇说起。
+【正文】
+{BODY}
+【参考来源】
+- 《德宏州志》
+"""
+NOW = datetime(2026, 12, 2, 3, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+TOMORROW = datetime(2026, 12, 3, 3, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+
+def _fb(score: int) -> dict[str, Any]:
+    return {
+        "scores": dict.fromkeys(DIMENSIONS, score),
+        "must_fix": [] if score >= 4 else ["改开头"],
+    }
+
+
+class FakeWriter:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def generate(self, prompt: str) -> str:
+        self.calls += 1
+        return RAW
+
+
+class FakeJudge:
+    def __init__(self, scores: list[int], fail_first: int = 0) -> None:
+        self.scores = scores
+        self.fail_first = fail_first
+        self.calls = 0
+
+    def judge(self, system: str, user: str) -> dict[str, Any]:
+        self.calls += 1
+        if self.calls <= self.fail_first:
+            raise LLMError("评审服务不可用")
+        return _fb(self.scores[min(self.calls - self.fail_first - 1, len(self.scores) - 1)])
+
+
+def _store(tmp_path: Path) -> SqliteState:
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    return store
+
+
+def _run(ws: Path, **kw: Any) -> Any:
+    kw.setdefault("writer", FakeWriter())
+    kw.setdefault("judge", FakeJudge([5]))
+    kw.setdefault("now", NOW)
+    return run_daily_sqlite(ws, **kw)
+
+
+def test_daily_claims_writes_and_saves_for_review(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.create_topic("t1", "芒市｜从一样傣味小吃切入")
+    result = _run(tmp_path / "workspace")
+    assert result.status == "awaiting_review"
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    assert task.status == "awaiting_review"
+    version = store.latest_version(task.id)
+    assert version is not None
+    assert version.article.title == "芒市人为什么爱吃苦？"
+    assert (tmp_path / "workspace" / "out" / "2026-12-02" / "article.md").is_file()
+    assert store.get_topic("t1").status == "awaiting_review"
+    # 同日重跑幂等：不重新生成
+    writer = FakeWriter()
+    again = _run(tmp_path / "workspace", writer=writer)
+    assert again.status == "awaiting_review"
+    assert writer.calls == 0
+
+
+def test_no_topic_and_backlog(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    assert _run(tmp_path / "workspace").status == "no_topic"
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-01")
+    assert task is not None
+    from inkloop.core.article import Article
+
+    store.save_version("v1", task.id, 1, Article("标题", "封面", "摘要", "正文"))
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+    result = _run(tmp_path / "workspace", max_pending_review=1)
+    assert result.status == "review_backlog"
+    assert store.get_task_by_day("2026-12-02") is None
+
+
+def test_judge_failure_keeps_progress_and_resumes(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    writer = FakeWriter()
+    failed = _run(tmp_path / "workspace", writer=writer, judge=FakeJudge([5], fail_first=1))
+    assert failed.status == "failed"
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    assert task.status == "writing"
+    checkpoint = store.get_writing_checkpoint(task.id)
+    assert checkpoint.get("candidate")
+    # 重跑只补评审，不重新生成
+    resumed_writer = FakeWriter()
+    resumed = _run(tmp_path / "workspace", writer=resumed_writer, judge=FakeJudge([5]))
+    assert resumed.status == "awaiting_review"
+    assert resumed_writer.calls == 0
+    assert store.get_task_by_day("2026-12-02").status == "awaiting_review"
+
+
+def test_older_unfinished_task_recovered_first(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.create_topic("t-old", "旧选题")
+    store.create_topic("t-new", "新选题")
+    old = store.claim_next("2026-12-01")
+    assert old is not None
+    result = _run(tmp_path / "workspace")
+    assert result.status == "awaiting_review"
+    assert store.get_task_by_day("2026-12-01").status == "awaiting_review"
+    assert store.get_task_by_day("2026-12-02").status == "awaiting_review"
+    assert result.recovery_failures == []
+
+
+def test_recovery_failure_isolated_from_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    store.create_topic("t-old", "旧选题")
+    store.create_topic("t-new", "新选题")
+    old = store.claim_next("2026-12-01")
+    assert old is not None
+
+    class BoomWriter(FakeWriter):
+        def generate(self, prompt: str) -> str:
+            if "旧选题" in prompt:
+                raise RuntimeError("模型故障")
+            return super().generate(prompt)
+
+    result = _run(tmp_path / "workspace", writer=BoomWriter())
+    assert result.status == "awaiting_review"
+    assert len(result.recovery_failures) == 1
+    assert store.get_task_by_day("2026-12-01").status == "writing"
+    assert store.get_task_by_day("2026-12-02").status == "awaiting_review"
+
+
+def test_busy_lock_returns_busy(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    with workspace_lock(tmp_path / "workspace" / "out" / ".daily.lock"):
+        result = _run(tmp_path / "workspace")
+    assert result.status == "busy"
+
+
+def test_revising_task_not_rewritten_by_daily(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    result = _run(tmp_path / "workspace")
+    assert result.status == "awaiting_review"
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    version = store.latest_version(task.id)
+    assert version is not None
+    store.record_review("r1", version.id, "rejected", "account", feedback="改")
+    writer = FakeWriter()
+    again = _run(tmp_path / "workspace", writer=writer, now=TOMORROW)
+    # 修改中的旧稿不由每日流程重写；今日无待写选题
+    assert again.status == "no_topic"
+    assert writer.calls == 0
+    assert store.get_task_by_day("2026-12-02").status == "revising"
