@@ -647,6 +647,66 @@ class SqliteState:
                 raise RuntimeError("任务状态更新冲突")
             return Task(current.id, current.day, current.topic_id, status, expected_revision + 1)
 
+    def get_task_by_day(self, day: str) -> Task | None:
+        """按日期取每日任务；同一天最多一个任务。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE day = ?", (day,)).fetchone()
+        return _task(row) if row else None
+
+    def pending_review_count(self) -> int:
+        """待人工审稿的任务数；用于积压上限判断。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('awaiting_review', 'revising')"
+            ).fetchone()
+        return int(row["n"])
+
+    def next_pending_topic(self) -> Topic | None:
+        """下一篇待写选题：优先级高者先，同级按创建顺序。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM topics WHERE status = 'pending' "
+                "ORDER BY priority DESC, rowid ASC LIMIT 1"
+            ).fetchone()
+        return _topic(row) if row else None
+
+    def unfinished_tasks(self) -> list[Task]:
+        """跨日恢复：仍在写作或修改中的任务，按日期先后。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('writing', 'revising') ORDER BY day ASC"
+            ).fetchall()
+        return [_task(row) for row in rows]
+
+    def latest_version(self, task_id: str) -> ArticleVersion | None:
+        """任务最新稿件版本；审稿与改稿都针对最新版。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM article_versions WHERE task_id = ? ORDER BY number DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return _version(row) if row else None
+
+    def delivery_for_task(self, task_id: str) -> Delivery | None:
+        """经审稿记录关联任务的投递；无批准或无投递时返回 None。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT d.* FROM deliveries d "
+                "JOIN reviews r ON r.id = d.review_id "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "WHERE v.task_id = ?",
+                (task_id,),
+            ).fetchone()
+        return _delivery(row) if row else None
+
+    def retryable_deliveries(self) -> list[Delivery]:
+        """已批准且可自动重试的投递（ready/uploaded）；待对账的不自动重发。"""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM deliveries WHERE status IN ('ready', 'uploaded') ORDER BY id ASC"
+            ).fetchall()
+        return [_delivery(row) for row in rows]
+
 
 def _topic(row: sqlite3.Row) -> Topic:
     return Topic(
