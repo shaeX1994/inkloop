@@ -176,6 +176,17 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
     return ImportResult(backup, len(topics), len(states), False)
 
 
+def _record_legacy_row(
+    conn: sqlite3.Connection, kind: str, row_id: str, status: str, revision: int
+) -> None:
+    """记录迁移行归属与导入时基线；重建据此识别自有行并发现业务修改。"""
+    conn.execute("INSERT INTO legacy_rows(kind, row_id) VALUES (?, ?)", (kind, row_id))
+    conn.execute(
+        "INSERT INTO legacy_baseline(kind, row_id, status, revision) VALUES (?, ?, ?, ?)",
+        (kind, row_id, status, revision),
+    )
+
+
 def _insert_legacy(
     conn: sqlite3.Connection,
     topics: list[_Topic],
@@ -190,12 +201,14 @@ def _insert_legacy(
             "INSERT INTO topics(id, title, source, status, revision) VALUES (?, ?, ?, ?, ?)",
             (topic.id, topic.title, "legacy", topic.status, revision),
         )
+        _record_legacy_row(conn, "topic", topic.id, topic.status, revision)
     for day, state in states.items():
         topic = linked[day]
         conn.execute(
             "INSERT INTO tasks(id, day, topic_id, status) VALUES (?, ?, ?, ?)",
             (f"legacy-task-{day}", day, topic.id, topic.status),
         )
+        _record_legacy_row(conn, "task", f"legacy-task-{day}", topic.status, 0)
         conn.execute(
             "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
             (day, json.dumps(state, ensure_ascii=False, sort_keys=True)),
@@ -219,11 +232,51 @@ def _insert_legacy(
                     json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True),
                 ),
             )
+            conn.execute(
+                "INSERT INTO legacy_rows(kind, row_id) VALUES ('version', ?)",
+                (f"legacy-version-{day}",),
+            )
         if topic.status == "drafted":
             conn.execute(
                 "INSERT INTO legacy_drafts(day, draft_media_id, thumb_media_id) VALUES (?, ?, ?)",
                 (day, state["draft_media_id"], state.get("thumb_media_id")),
             )
+
+
+def _owned_ids(conn: sqlite3.Connection, kind: str) -> list[str]:
+    rows = conn.execute("SELECT row_id FROM legacy_rows WHERE kind = ?", (kind,)).fetchall()
+    return [row["row_id"] for row in rows]
+
+
+def _guard_unchanged_baseline(
+    conn: sqlite3.Connection, owned_topics: list[str], owned_tasks: list[str]
+) -> None:
+    """迁移行被业务操作改过（状态或修订号变化）时拒绝重建，防止决策丢失或倒退。"""
+    for kind, table, ids in (
+        ("topic", "topics", owned_topics),
+        ("task", "tasks", owned_tasks),
+    ):
+        for row_id in ids:
+            base = conn.execute(
+                "SELECT status, revision FROM legacy_baseline WHERE kind = ? AND row_id = ?",
+                (kind, row_id),
+            ).fetchone()
+            current = conn.execute(
+                f"SELECT status, revision FROM {table} WHERE id = ?",  # noqa: S608 - 表名来自固定白名单
+                (row_id,),
+            ).fetchone()
+            if base is None or current is None:
+                raise ValueError("迁移行归属记录不完整，不能重建覆盖")
+            if (current["status"], current["revision"]) != (base["status"], base["revision"]):
+                raise ValueError("迁移数据已被业务操作修改，不能重建覆盖")
+
+
+def _delete_owned(conn: sqlite3.Connection, table: str, ids: list[str]) -> None:
+    for row_id in ids:
+        conn.execute(
+            f"DELETE FROM {table} WHERE id = ?",  # noqa: S608 - 表名来自固定白名单
+            (row_id,),
+        )
 
 
 def rebuild_legacy_import(workspace: Path) -> ImportResult:
@@ -255,33 +308,44 @@ def rebuild_legacy_import(workspace: Path) -> ImportResult:
                 raise ValueError("尚未导入旧数据，请先执行 migrate-import")
             if previous["backup_name"] == backup.name:
                 return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
+            owned_topics = _owned_ids(conn, "topic")
+            owned_tasks = _owned_ids(conn, "task")
+            owned_versions = _owned_ids(conn, "version")
             if (
-                conn.execute("SELECT 1 FROM topics WHERE id NOT LIKE 'legacy-%' LIMIT 1").fetchone()
+                conn.execute(
+                    "SELECT 1 FROM topics WHERE id NOT IN (SELECT row_id FROM legacy_rows "
+                    "WHERE kind = 'topic') LIMIT 1"
+                ).fetchone()
                 is not None
             ):
                 raise ValueError("SQLite 已有迁移后的新业务选题，不能重建覆盖")
             if (
-                conn.execute("SELECT 1 FROM tasks WHERE id NOT LIKE 'legacy-%' LIMIT 1").fetchone()
+                conn.execute(
+                    "SELECT 1 FROM tasks WHERE id NOT IN (SELECT row_id FROM legacy_rows "
+                    "WHERE kind = 'task') LIMIT 1"
+                ).fetchone()
                 is not None
             ):
                 raise ValueError("SQLite 已有迁移后的新业务任务，不能重建覆盖")
-            # 迁移行不进入审稿与投递；出现引用即说明有人为改动，拒绝重建。
-            for table, column in (
-                ("reviews", "version_id"),
-                ("article_versions", "task_id"),
+            _guard_unchanged_baseline(conn, owned_topics, owned_tasks)
+            # 迁移自有版本可随重建替换；新增版本或任何审稿引用都拒绝。
+            if (
+                conn.execute(
+                    "SELECT 1 FROM article_versions WHERE id NOT IN "
+                    "(SELECT row_id FROM legacy_rows WHERE kind = 'version') LIMIT 1"
+                ).fetchone()
+                is not None
             ):
-                if (
-                    conn.execute(
-                        f"SELECT 1 FROM {table} WHERE {column} LIKE 'legacy-%' LIMIT 1"  # noqa: S608 - 表名与列名来自固定白名单
-                    ).fetchone()
-                    is not None
-                ):
-                    raise ValueError("迁移数据已被审稿或投递引用，不能重建覆盖")
+                raise ValueError("迁移数据已有新增稿件版本，不能重建覆盖")
+            if conn.execute("SELECT 1 FROM reviews LIMIT 1").fetchone() is not None:
+                raise ValueError("迁移数据已被审稿或投递引用，不能重建覆盖")
             conn.execute("DELETE FROM legacy_drafts")
             conn.execute("DELETE FROM legacy_checkpoints")
-            conn.execute("DELETE FROM article_versions WHERE task_id LIKE 'legacy-%'")
-            conn.execute("DELETE FROM tasks WHERE id LIKE 'legacy-%'")
-            conn.execute("DELETE FROM topics WHERE id LIKE 'legacy-%'")
+            _delete_owned(conn, "article_versions", owned_versions)
+            _delete_owned(conn, "tasks", owned_tasks)
+            _delete_owned(conn, "topics", owned_topics)
+            conn.execute("DELETE FROM legacy_rows")
+            conn.execute("DELETE FROM legacy_baseline")
             _insert_legacy(conn, topics, states)
             conn.execute(
                 "UPDATE legacy_migrations SET backup_name = ?, topics_count = ?, tasks_count = ? "

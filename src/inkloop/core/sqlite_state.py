@@ -93,6 +93,18 @@ CREATE TABLE IF NOT EXISTS legacy_drafts (
     draft_media_id TEXT NOT NULL,
     thumb_media_id TEXT
 );
+CREATE TABLE IF NOT EXISTS legacy_rows (
+    kind TEXT NOT NULL CHECK (kind IN ('topic', 'task', 'version')),
+    row_id TEXT NOT NULL,
+    PRIMARY KEY (kind, row_id)
+);
+CREATE TABLE IF NOT EXISTS legacy_baseline (
+    kind TEXT NOT NULL CHECK (kind IN ('topic', 'task')),
+    row_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (kind, row_id)
+);
 """
 
 
