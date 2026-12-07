@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import zipfile
 from contextlib import closing
 from dataclasses import dataclass
@@ -68,6 +69,9 @@ def _states(snapshot: dict[str, bytes]) -> dict[str, dict[str, Any]]:
 
 
 def _status(state: dict[str, Any], topic: _Topic) -> str:
+    # 待投递标记优先于草稿 ID：结果未知的写入即使留有 ID 也不能当作完成。
+    if state.get("upload_pending") or state.get("draft_pending"):
+        raise ValueError("存在待投递的旧任务，需先在旧流程完成或人工对账")
     if state.get("draft_media_id"):
         if not isinstance(state["draft_media_id"], str):
             raise ValueError("旧草稿 ID 无效")
@@ -120,6 +124,19 @@ def _link_topics(topics: list[_Topic], states: dict[str, dict[str, Any]]) -> dic
     return linked
 
 
+def _recheck_imported_drafts(conn: sqlite3.Connection) -> None:
+    """旧版本可能把未核销的草稿导入为已完成；幂等重跑时按当前语义复核。"""
+    rows = conn.execute(
+        "SELECT d.day, c.state_json, t.status FROM legacy_drafts d "
+        "JOIN legacy_checkpoints c ON c.day = d.day "
+        "JOIN tasks t ON t.day = d.day"
+    ).fetchall()
+    for row in rows:
+        state = json.loads(row["state_json"])
+        if state.get("upload_pending") or state.get("draft_pending") or row["status"] != "drafted":
+            raise ValueError("已导入的旧草稿未完成核销或待对账，须先对账并重建迁移副本")
+
+
 def import_legacy_workspace(workspace: Path) -> ImportResult:
     """只迁移可安全表达的旧状态；任何冲突使整笔导入回滚。"""
     backup = create_legacy_backup(workspace)
@@ -144,6 +161,7 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
             if previous is not None:
                 if previous["backup_name"] != backup.name:
                     raise ValueError("旧数据已迁移，当前工作区内容与迁移快照不同")
+                _recheck_imported_drafts(conn)
                 return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
             if conn.execute("SELECT 1 FROM topics LIMIT 1").fetchone() is not None:
                 raise ValueError("SQLite 已有选题，不能覆盖现有业务状态")
