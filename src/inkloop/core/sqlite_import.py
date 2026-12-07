@@ -369,8 +369,8 @@ def _guard_no_draft_regression(
     否则拒绝整笔重建，须先在远端撤销草稿或完成对账。
     """
     rows = conn.execute(
-        "SELECT t.day, t.status, d.draft_media_id FROM tasks t "
-        "JOIN legacy_drafts d ON d.day = t.day"
+        "SELECT t.day, t.status, t.topic_id, p.title, d.draft_media_id FROM tasks t "
+        "JOIN topics p ON p.id = t.topic_id JOIN legacy_drafts d ON d.day = t.day"
     ).fetchall()
     if not rows:
         return
@@ -382,11 +382,15 @@ def _guard_no_draft_regression(
         state = states.get(row["day"])
         if (
             topic is None
+            or topic.id != row["topic_id"]
+            or topic.title != row["title"]
             or topic.status != "drafted"
             or state is None
             or state.get("draft_media_id") != row["draft_media_id"]
         ):
-            raise ValueError("重建会使已存草稿任务倒退或丢失草稿记录，须先撤销远端草稿或对账")
+            raise ValueError(
+                "重建会使已存草稿任务倒退、改绑选题或丢失草稿记录，须先撤销远端草稿或对账"
+            )
 
 
 _BACKUP_NAME = re.compile(r"^legacy-v1-[0-9a-f]{64}\.zip$")
@@ -428,8 +432,10 @@ def _backfill_ownership(conn: sqlite3.Connection, workspace: Path, backup_name: 
         if article_data:
             if not isinstance(article_data, dict):
                 raise ValueError("原迁移备份中的稿件结构无效")
+            # 按旧版构造语义解析：原库可能含类型错误的稿件，核验须与库内一致；
+            # 当前快照的严格类型校验在 _insert_legacy，重建时会拒绝坏数据
             payload = json.dumps(
-                _validated_article(article_data).to_dict(), ensure_ascii=False, sort_keys=True
+                Article.from_dict(article_data).to_dict(), ensure_ascii=False, sort_keys=True
             )
             expected["article_versions"][f"legacy-version-{day}"] = (
                 f"legacy-task-{day}",

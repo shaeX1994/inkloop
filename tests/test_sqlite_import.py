@@ -583,6 +583,96 @@ def test_rebuild_refuses_draft_regression(tmp_path: Path) -> None:
         assert conn.execute("SELECT draft_media_id FROM legacy_drafts").fetchone()[0] == "draft-old"
 
 
+def test_rebuild_refuses_draft_rebound_to_other_topic(tmp_path: Path) -> None:
+    """新快照把同一天的核销选题换成另一个时，重建不得把草稿改绑过去。"""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [x] 选题A <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8")
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "选题A", "article": _article(), "draft_media_id": "draft-old"},
+    )
+    import_legacy_workspace(workspace)
+    store = SqliteState(workspace)
+    topics.write_text("- [x] 选题B <!-- 2026-12-02 已存草稿 -->\n", encoding="utf-8")
+    _state(
+        workspace,
+        "2026-12-02",
+        {"topic": "选题B", "article": _article(), "draft_media_id": "draft-old"},
+    )
+    with pytest.raises(ValueError, match="改绑"):
+        rebuild_legacy_import(workspace)
+    task = store.get_task("legacy-task-2026-12-02")
+    assert task is not None
+    assert task.topic_id == "legacy-topic-1"
+    assert store.get_topic("legacy-topic-1").title == "选题A"
+
+
+def test_upgrade_accepts_original_backup_with_bad_article_types(tmp_path: Path) -> None:
+    """旧版导入过类型错误稿件时，归属升级按历史语义核验；重建仍拒绝坏数据。"""
+    import hashlib
+    import zipfile
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    topics = workspace / "topics.md"
+    topics.write_text("- [ ] 选题 <!-- inkloop:2026-12-02 -->\n", encoding="utf-8")
+    bad_article = {**_article(), "body": 123}
+    checkpoint = {"topic": "选题", "article": bad_article}
+    _state(workspace, "2026-12-02", checkpoint)
+    # 手工构造旧版遗留库：body=123 的稿件已被写入
+    members = {
+        "topics.md": topics.read_bytes(),
+        "out/2026-12-02/state.json": (workspace / "out" / "2026-12-02" / "state.json").read_bytes(),
+    }
+    digest = hashlib.sha256()
+    for name, data in members.items():
+        digest.update(name.encode("utf-8"))
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    (workspace / "migration").mkdir()
+    backup_name = f"legacy-v1-{digest.hexdigest()}.zip"
+    with zipfile.ZipFile(workspace / "migration" / backup_name, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    store = SqliteState(workspace)
+    store.initialize()
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "INSERT INTO topics(id, title, source, status, revision) "
+            "VALUES ('legacy-topic-1', '选题', 'legacy', 'awaiting_review', 1)"
+        )
+        conn.execute(
+            "INSERT INTO tasks(id, day, topic_id, status) "
+            "VALUES ('legacy-task-2026-12-02', '2026-12-02', 'legacy-topic-1', 'awaiting_review')"
+        )
+        conn.execute(
+            "INSERT INTO article_versions(id, task_id, number, article_json) "
+            "VALUES ('legacy-version-2026-12-02', 'legacy-task-2026-12-02', 1, ?)",
+            (json.dumps(bad_article, ensure_ascii=False, sort_keys=True),),
+        )
+        conn.execute(
+            "INSERT INTO legacy_checkpoints(day, state_json) VALUES ('2026-12-02', ?)",
+            (json.dumps(checkpoint, ensure_ascii=False, sort_keys=True),),
+        )
+        conn.execute(
+            "INSERT INTO legacy_migrations(id, backup_name, topics_count, tasks_count) "
+            "VALUES ('v1', ?, 1, 1)",
+            (backup_name,),
+        )
+    # 新增选题触发重建：升级核验通过，但当前快照仍含坏稿件时拒绝
+    topics.write_text("- [ ] 选题 <!-- inkloop:2026-12-02 -->\n- [ ] 新选题\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="类型无效"):
+        rebuild_legacy_import(workspace)
+    # 修正当前稿件后重建成功
+    _state(workspace, "2026-12-02", {"topic": "选题", "article": _article()})
+    result = rebuild_legacy_import(workspace)
+    assert result.rebuilt is True
+    assert store.get_topic("legacy-topic-2").status == "pending"
+
+
 def test_upgrade_accepts_original_backup_with_pending_flag(tmp_path: Path) -> None:
     """原备份含旧版待对账标记、当前快照已修正时，归属升级与重建应成功。"""
     workspace = tmp_path / "workspace"
