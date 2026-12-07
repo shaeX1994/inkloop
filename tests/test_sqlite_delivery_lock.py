@@ -12,6 +12,7 @@ from threading import Event
 from typing import Any
 
 import pytest
+from PIL import Image
 
 from inkloop.core.article import Article
 from inkloop.core.daily import Busy, publish_approved, workspace_lock
@@ -107,6 +108,11 @@ def _send_upload_in_process(
         Path(outcome).write_text("busy", encoding="utf-8")
     else:
         Path(outcome).write_text("sent", encoding="utf-8")
+
+
+def _write_jpeg_cover(path: Path) -> None:
+    """生成真实 JPEG 封面，使旧流程跳过封面生成（CI 无思源宋体）。"""
+    Image.new("RGB", (4, 4), (200, 200, 200)).save(path, format="JPEG")
 
 
 def _legacy_publish_in_process(
@@ -406,7 +412,7 @@ def test_paused_legacy_sender_blocks_sqlite_attempt_in_process(tmp_path: Path) -
         ),
         encoding="utf-8",
     )
-    (legacy_dir / "cover.jpg").write_bytes((tmp_path / "cover.jpg").read_bytes())
+    _write_jpeg_cover(legacy_dir / "cover.jpg")
     entered, release = Event(), Event()
 
     class PausedLegacyPublisher(_Publisher):
@@ -459,7 +465,7 @@ def test_paused_legacy_sender_blocks_new_attempt_in_another_process(tmp_path: Pa
         ),
         encoding="utf-8",
     )
-    (legacy_dir / "cover.jpg").write_bytes((tmp_path / "cover.jpg").read_bytes())
+    _write_jpeg_cover(legacy_dir / "cover.jpg")
     context = get_context("spawn")
     entered, release = context.Event(), context.Event()
     outcome = tmp_path / "legacy-outcome.txt"
