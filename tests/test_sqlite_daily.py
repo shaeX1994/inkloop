@@ -164,6 +164,32 @@ def test_busy_lock_returns_busy(tmp_path: Path) -> None:
     assert result.status == "busy"
 
 
+def test_rerun_reuses_saved_first_version_after_crash(tmp_path: Path) -> None:
+    """save_version 已提交但状态未流转时，重跑复用首版而不是再分配版本 1。"""
+    import sqlite3
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    first = _run(tmp_path / "workspace")
+    assert first.status == "awaiting_review"
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    version = store.latest_version(task.id)
+    assert version is not None
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE tasks SET status = 'writing', revision = 0 WHERE id = ?", (task.id,))
+        conn.execute("UPDATE topics SET status = 'writing', revision = 1 WHERE id = 't1'")
+    writer = FakeWriter()
+    again = _run(tmp_path / "workspace", writer=writer)
+    assert again.status == "awaiting_review"
+    assert writer.calls == 0
+    after = store.get_task_by_day("2026-12-02")
+    assert after is not None
+    reused = store.latest_version(after.id)
+    assert reused is not None
+    assert reused.id == version.id
+
+
 def test_revising_task_not_rewritten_by_daily(tmp_path: Path) -> None:
     store = _store(tmp_path)
     store.create_topic("t1", "选题")
