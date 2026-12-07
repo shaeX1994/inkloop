@@ -182,18 +182,24 @@ class SqliteState:
             self.path.chmod(0o600)
         with closing(self._connect()) as conn:
             conn.executescript(_SCHEMA)
+            # 增列与回填在同一事务内：中途退出不会留下"有列无序号"的半升级状态
+            conn.execute("BEGIN IMMEDIATE")
             columns = {row[1] for row in conn.execute("PRAGMA table_info(topics)")}
             if "created_seq" not in columns:
-                # 旧库升级：按当前 rowid 顺序一次性固定创建序号，此后 VACUUM/重建不再改变领取顺序
                 conn.execute("ALTER TABLE topics ADD COLUMN created_seq INTEGER")
-                conn.execute(
-                    "UPDATE topics SET created_seq = "
-                    "(SELECT COUNT(*) FROM topics t2 WHERE t2.rowid <= topics.rowid)"
-                )
+            # 旧库升级或旧版导入遗留的 NULL 序号：按当前 rowid 顺序一次性固定，
+            # 此后 VACUUM/重建不再改变领取顺序
+            conn.execute(
+                "UPDATE topics SET created_seq = "
+                "(SELECT COALESCE(MAX(created_seq), 0) FROM topics WHERE created_seq IS NOT NULL) "
+                "+ (SELECT COUNT(*) FROM topics t2 WHERE t2.rowid <= topics.rowid) "
+                "WHERE created_seq IS NULL"
+            )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_topics_status_priority "
                 "ON topics(status, priority DESC, created_seq ASC)"
             )
+            conn.execute("COMMIT")
 
     def create_topic(
         self, topic_id: str, title: str, *, priority: int = 0, source: str | None = None

@@ -167,6 +167,28 @@ def test_initialize_backfills_creation_order_for_legacy_database(tmp_path: Path)
     assert seqs["third"] > seqs["second"] > seqs["first"]
 
 
+def test_initialize_backfills_null_creation_seq(tmp_path: Path) -> None:
+    """旧版导入遗留的 NULL 序号：初始化按 rowid 顺序回填，领取顺序确定。"""
+    store = _store(tmp_path)
+    store.create_topic("first", "先")
+    store.create_topic("second", "后")
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE topics SET created_seq = NULL")
+    SqliteState(tmp_path / "workspace").initialize()
+    topic = store.next_pending_topic()
+    assert topic is not None
+    assert topic.id == "first"
+    with sqlite3.connect(store.path) as conn:
+        seqs = dict(conn.execute("SELECT id, created_seq FROM topics"))
+    assert seqs["first"] is not None
+    assert seqs["second"] > seqs["first"]
+    # 回填后新建选题仍排在既有选题之后
+    store.create_topic("third", "新")
+    with sqlite3.connect(store.path) as conn:
+        seqs = dict(conn.execute("SELECT id, created_seq FROM topics"))
+    assert seqs["third"] > seqs["second"]
+
+
 def test_retryable_deliveries_ordered_by_task_day(tmp_path: Path) -> None:
     """重试列表按任务日期先后，与旧流程按日重试一致，不受投递 ID 影响。"""
     store = _store(tmp_path)
