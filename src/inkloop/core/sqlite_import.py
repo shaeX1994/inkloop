@@ -341,19 +341,18 @@ def _guard_unchanged_baseline(
     conn: sqlite3.Connection, owned_topics: list[str], owned_tasks: list[str]
 ) -> None:
     """迁移行被业务操作改过（状态或修订号变化）时拒绝重建，防止决策丢失或倒退。"""
-    for kind, table, ids in (
-        ("topic", "topics", owned_topics),
-        ("task", "tasks", owned_tasks),
-    ):
+    # 固定语句按表查询，避免动态拼接 SQL；值全部参数绑定
+    queries = {
+        "topic": "SELECT status, revision FROM topics WHERE id = ?",
+        "task": "SELECT status, revision FROM tasks WHERE id = ?",
+    }
+    for kind, ids in (("topic", owned_topics), ("task", owned_tasks)):
         for row_id in ids:
             base = conn.execute(
                 "SELECT status, revision FROM legacy_baseline WHERE kind = ? AND row_id = ?",
                 (kind, row_id),
             ).fetchone()
-            current = conn.execute(
-                f"SELECT status, revision FROM {table} WHERE id = ?",  # noqa: S608 - 表名来自固定白名单
-                (row_id,),
-            ).fetchone()
+            current = conn.execute(queries[kind], (row_id,)).fetchone()
             if base is None or current is None:
                 raise ValueError("迁移行归属记录不完整，不能重建覆盖")
             if (current["status"], current["revision"]) != (base["status"], base["revision"]):
@@ -468,11 +467,15 @@ def _backfill_ownership(conn: sqlite3.Connection, workspace: Path, backup_name: 
 
 
 def _delete_owned(conn: sqlite3.Connection, table: str, ids: list[str]) -> None:
+    # 固定语句按表删除，避免动态拼接 SQL；值全部参数绑定
+    statements = {
+        "article_versions": "DELETE FROM article_versions WHERE id = ?",
+        "tasks": "DELETE FROM tasks WHERE id = ?",
+        "topics": "DELETE FROM topics WHERE id = ?",
+    }
+    statement = statements[table]
     for row_id in ids:
-        conn.execute(
-            f"DELETE FROM {table} WHERE id = ?",  # noqa: S608 - 表名来自固定白名单
-            (row_id,),
-        )
+        conn.execute(statement, (row_id,))
 
 
 def rebuild_legacy_import(workspace: Path) -> ImportResult:
