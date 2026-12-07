@@ -171,8 +171,9 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
             for topic in topics:
                 revision = 0 if topic.status == "pending" else 1
                 conn.execute(
-                    "INSERT INTO topics(id, title, source, status, revision) "
-                    "VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO topics(id, title, source, status, revision, created_seq) "
+                    "VALUES (?, ?, ?, ?, ?, "
+                    "(SELECT COALESCE(MAX(created_seq), 0) + 1 FROM topics))",
                     (topic.id, topic.title, "legacy", topic.status, revision),
                 )
             for day, state in states.items():
