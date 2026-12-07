@@ -45,11 +45,11 @@ def _write_auto_article(out_dir: Path, text: str) -> None:
 
 
 def _finished_result(store: SqliteState, task: Task, out_dir: Path) -> DailyResult:
-    """非写作态：补落本地稿件后按当前状态短路返回。"""
-    article_file = out_dir / "article.md"
+    """非写作态：按自动稿标记对账本地稿件后按当前状态短路返回。"""
     version = store.latest_version(task.id)
-    if version is not None and not article_file.exists():
-        _atomic_write(article_file, version.article.to_text())
+    if version is not None:
+        # 未被人工修改的旧自动稿更新为已保存版本；人工修订保留
+        _write_auto_article(out_dir, version.article.to_text())
     if task.status == "awaiting_review":
         return DailyResult("awaiting_review", f"{task.day} 的稿件已生成，等待人工审稿", out_dir)
     return DailyResult("already_done", f"{task.day} 的任务已推进到 {task.status}", out_dir)
