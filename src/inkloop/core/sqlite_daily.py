@@ -9,11 +9,11 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from inkloop.core.article import write_and_refine
+from inkloop.core.article import Checkpoint, write_and_refine
 from inkloop.core.daily import Busy, DailyResult, load_style_guide, workspace_lock
 from inkloop.core.sqlite_state import SqliteState, Task
 from inkloop.ports import Judge, Writer
@@ -77,20 +77,23 @@ def _run_task(
     if not checkpoint:
         # 迁移导入的旧任务可能已有写作进度（legacy_checkpoints）：接续而非重新生成初稿
         legacy = store.legacy_checkpoint_for_day(task.day)
-        resumed: dict[str, Any] = {
-            key: legacy[key]
-            for key in (
-                "candidate",
-                "best",
-                "score",
-                "round",
-                "round_limit",
-                "phase",
-                "feedback",
-                "review_history",
-            )
-            if key in legacy
-        }
+        resumed = cast(
+            Checkpoint,
+            {
+                key: legacy[key]
+                for key in (
+                    "candidate",
+                    "best",
+                    "score",
+                    "round",
+                    "round_limit",
+                    "phase",
+                    "feedback",
+                    "review_history",
+                )
+                if key in legacy
+            },
+        )
         if resumed:
             store.save_writing_checkpoint(task.id, resumed)
             checkpoint = resumed

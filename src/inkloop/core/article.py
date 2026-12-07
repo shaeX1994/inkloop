@@ -7,7 +7,7 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, TypedDict
 
 from inkloop.ports import Judge, LLMError, Writer
 
@@ -205,7 +205,23 @@ class Draft:
     reviewed: bool = True  # False：一次有效评审都没拿到，不能当作定稿
 
 
-Progress = Callable[[dict[str, Any]], None]
+class Checkpoint(TypedDict, total=False):
+    """写作检查点的共享结构；生产者（write_and_refine）与消费者（存储层）一致。
+
+    渐进填充，故 total=False；JSON 读取边界负责类型收窄，内部不重复校验。
+    """
+
+    candidate: dict[str, Any]
+    best: dict[str, Any]
+    score: float
+    round: int
+    round_limit: int
+    phase: str
+    feedback: dict[str, Any]
+    review_history: list[dict[str, Any]]
+
+
+Progress = Callable[[Checkpoint], None]
 
 
 def write_and_refine(
@@ -218,7 +234,7 @@ def write_and_refine(
     pass_score: float = 4.0,
     min_gain: float = 0.2,
     start: Article | None = None,
-    checkpoint: dict[str, Any] | None = None,
+    checkpoint: Checkpoint | None = None,
     on_progress: Progress | None = None,
 ) -> Draft:
     """写初稿 → 评审 → 按意见改写，直到达标、提升停滞或用完轮数。返回得分最高的一版。
@@ -278,7 +294,7 @@ def write_and_refine(
             or (prev_best is not None and score - prev_best < min_gain)
             or rnd >= limit
         )
-        progress: dict[str, Any] = {
+        progress: Checkpoint = {
             "review_history": history,
             "round": rnd,
             "phase": "complete" if stop else "revise",

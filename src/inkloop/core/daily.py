@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -30,6 +30,7 @@ else:
 from inkloop.core.article import (
     Article,
     ArticleError,
+    Checkpoint,
     checked_article,
     render_html,
     write_and_refine,
@@ -371,8 +372,8 @@ def _run(
             load_style_guide(workspace / "style"),
             max_rounds=max_rounds,
             min_gain=min_gain,
-            checkpoint=state.data,
-            on_progress=state.update,
+            checkpoint=cast(Checkpoint, state.data),
+            on_progress=lambda update: state.update(dict(update)),
         )
         if not draft.reviewed:
             if state.get("phase") == "complete" and state.get("candidate"):
