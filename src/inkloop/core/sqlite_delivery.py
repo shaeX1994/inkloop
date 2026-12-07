@@ -1,4 +1,8 @@
-"""SQLite 投递边界：远端写入和人工对账共用工作区进程锁。"""
+"""SQLite 投递边界：远端写入和人工对账共用工作区进程锁。
+
+对账方法命名为 reconcile_*，与底层存储的 resolve_* 区分：
+AST004 按方法名拦截绕过本边界的运行代码，重名会误伤经锁边界的合法调用。
+"""
 
 from __future__ import annotations
 
@@ -89,7 +93,7 @@ class LockedDelivery:
                 raise
             return self.store.resolve_draft(delivery_id, attempt_id, media_id)
 
-    def resolve_upload(
+    def reconcile_upload(
         self,
         delivery_id: str,
         attempt_id: str,
@@ -102,7 +106,7 @@ class LockedDelivery:
                 delivery_id, attempt_id, media_id, confirmed_absent=confirmed_absent
             )
 
-    def resolve_draft(
+    def reconcile_draft(
         self,
         delivery_id: str,
         attempt_id: str,
