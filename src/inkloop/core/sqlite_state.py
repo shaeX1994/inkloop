@@ -93,6 +93,18 @@ CREATE TABLE IF NOT EXISTS legacy_drafts (
     draft_media_id TEXT NOT NULL,
     thumb_media_id TEXT
 );
+CREATE TABLE IF NOT EXISTS legacy_rows (
+    kind TEXT NOT NULL CHECK (kind IN ('topic', 'task', 'version')),
+    row_id TEXT NOT NULL,
+    PRIMARY KEY (kind, row_id)
+);
+CREATE TABLE IF NOT EXISTS legacy_baseline (
+    kind TEXT NOT NULL CHECK (kind IN ('topic', 'task')),
+    row_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (kind, row_id)
+);
 """
 
 
@@ -268,8 +280,13 @@ class SqliteState:
         account_id: str,
         *,
         feedback: str = "",
+        expected_article_json: str | None = None,
     ) -> Review:
-        """审稿决定、选题和任务状态在同一事务提交。"""
+        """审稿决定、选题和任务状态在同一事务提交。
+
+        expected_article_json 是审阅者实际读到的稿件内容（规范化 JSON）；
+        提供时必须与库内当前内容一致，防止版本内容被替换后陈旧批准生效。
+        """
         if not review_id.strip() or not account_id.strip():
             raise ValueError("审稿 ID 和目标账号不能为空")
         if decision not in {"approved", "rejected"}:
@@ -288,6 +305,21 @@ class SqliteState:
             ).fetchone()
             if version is None:
                 raise ValueError("稿件版本不存在")
+            replaceable = conn.execute(
+                "SELECT 1 FROM legacy_rows WHERE kind = 'version' AND row_id = ?",
+                (version_id,),
+            ).fetchone()
+            if replaceable is not None and expected_article_json is None:
+                raise ValueError("迁移版本可被重建替换，必须提供审阅时的稿件内容")
+            if expected_article_json is not None:
+                try:
+                    expected = json.dumps(
+                        json.loads(expected_article_json), ensure_ascii=False, sort_keys=True
+                    )
+                except (TypeError, ValueError):
+                    raise ValueError("审阅稿件内容不是合法 JSON") from None
+                if expected != version["article_json"]:
+                    raise ValueError("稿件内容与审阅时不一致，须重新审阅")
             latest = conn.execute(
                 "SELECT MAX(number) FROM article_versions WHERE task_id = ?",
                 (version["task_id"],),

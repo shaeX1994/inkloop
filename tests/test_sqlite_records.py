@@ -1,5 +1,6 @@
 """稿件版本与人工审稿决定的事务测试。"""
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -107,6 +108,87 @@ def test_invalid_version_cannot_be_approved(tmp_path: Path) -> None:
         store.record_review("review-invalid", version.id, "approved", "wechat-account")
     assert store.get_review("review-invalid") is None
     assert store.get_task(task_id) == waiting
+
+
+def test_stale_expected_content_cannot_approve_replaced_article(tmp_path: Path) -> None:
+    """审阅者读到的内容被替换后（如重建导入复用版本 ID），陈旧批准必须被拒绝。"""
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    task_id = _task(store)
+    read_article = _article("审阅时的稿件")
+    version = store.save_version("version-one", task_id, 1, read_article)
+    task = store.get_task(task_id)
+    assert task is not None
+    assert store.transition(task_id, task.revision, "awaiting_review") is not None
+    read_json = json.dumps(read_article.to_dict(), ensure_ascii=False, sort_keys=True)
+
+    # 模拟重建导入在同一版本 ID 下替换了稿件内容
+    replaced = _article("替换后的稿件")
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE article_versions SET article_json = ? WHERE id = ?",
+            (json.dumps(replaced.to_dict(), ensure_ascii=False, sort_keys=True), version.id),
+        )
+    with pytest.raises(ValueError, match="审阅时不一致"):
+        store.record_review(
+            "review-stale",
+            version.id,
+            "approved",
+            "wechat-account",
+            expected_article_json=read_json,
+        )
+    assert store.get_review("review-stale") is None
+    waiting = store.get_task(task_id)
+    assert waiting is not None
+    assert waiting.status == "awaiting_review"
+
+    # 审阅者重新读到当前内容后，批准可以通过
+    current_json = json.dumps(replaced.to_dict(), ensure_ascii=False, sort_keys=True)
+    approved = store.record_review(
+        "review-fresh", version.id, "approved", "wechat-account", expected_article_json=current_json
+    )
+    assert approved.version_id == version.id
+
+
+def test_invalid_expected_content_is_rejected(tmp_path: Path) -> None:
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    task_id = _task(store)
+    version = store.save_version("version-one", task_id, 1, _article("第一版"))
+    task = store.get_task(task_id)
+    assert task is not None
+    assert store.transition(task_id, task.revision, "awaiting_review") is not None
+    with pytest.raises(ValueError, match="合法 JSON"):
+        store.record_review(
+            "review-bad", version.id, "approved", "wechat-account", expected_article_json="not-json"
+        )
+    assert store.get_review("review-bad") is None
+
+
+def test_replaceable_legacy_version_requires_review_snapshot(tmp_path: Path) -> None:
+    """可被重建替换的迁移版本：缺少审阅内容快照时拒绝批准。"""
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    task_id = _task(store)
+    article = _article("迁移稿件")
+    version = store.save_version("version-one", task_id, 1, article)
+    task = store.get_task(task_id)
+    assert task is not None
+    assert store.transition(task_id, task.revision, "awaiting_review") is not None
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("INSERT INTO legacy_rows(kind, row_id) VALUES ('version', ?)", (version.id,))
+    with pytest.raises(ValueError, match="必须提供审阅时的稿件内容"):
+        store.record_review("review-no-snapshot", version.id, "approved", "wechat-account")
+    assert store.get_review("review-no-snapshot") is None
+    snapshot = json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True)
+    approved = store.record_review(
+        "review-with-snapshot",
+        version.id,
+        "approved",
+        "wechat-account",
+        expected_article_json=snapshot,
+    )
+    assert approved.version_id == version.id
 
 
 def test_review_and_state_update_roll_back_together(tmp_path: Path) -> None:
