@@ -115,6 +115,23 @@ def test_rerun_reuses_saved_first_version_after_crash(tmp_path: Path) -> None:
     assert reused.id == version.id
 
 
+def test_rerun_does_not_overwrite_human_edited_article(tmp_path: Path) -> None:
+    """自动稿未达标后人工修订了 article.md，重跑不得覆盖。"""
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    failed = _run(tmp_path / "workspace", judge=FakeJudge([2]))
+    assert failed.status == "failed"
+    article_file = tmp_path / "workspace" / "out" / "2026-12-02" / "article.md"
+    assert article_file.is_file()
+    article_file.write_text("【标题】人工修订稿\n【正文】\n人工内容", encoding="utf-8")
+    again = _run(tmp_path / "workspace", judge=FakeJudge([2]))
+    assert again.status == "failed"
+    assert article_file.read_text(encoding="utf-8") == "【标题】人工修订稿\n【正文】\n人工内容"
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    assert task.status == "writing"
+
+
 def test_no_topic_and_backlog(tmp_path: Path) -> None:
     store = _store(tmp_path)
     assert _run(tmp_path / "workspace").status == "no_topic"

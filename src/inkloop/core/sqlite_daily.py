@@ -74,8 +74,10 @@ def _run_task(
     )
     if not draft.reviewed:
         if draft.rounds > 0:
-            _atomic_write(article_file, draft.article.to_text())
-            message = "自动稿未达到交付边界；可人工修订 article.md 后显式批准"
+            # 已存在的 article.md 可能是人工修订稿，重跑不得覆盖
+            if not article_file.exists():
+                _atomic_write(article_file, draft.article.to_text())
+            message = "自动稿未达到交付边界；可人工修订 article.md 后运行 review-approve 显式批准"
         else:
             message = "评审未完成，稿件进度已保存，下次重跑只补评审"
         return DailyResult("failed", message, out_dir)
@@ -86,7 +88,8 @@ def _run_task(
     updated = store.transition(task.id, task.revision, "awaiting_review")
     if updated is None:
         return DailyResult("failed", "任务状态已变化，请重跑", out_dir)
-    _atomic_write(article_file, draft.article.to_text())
+    if not article_file.exists():
+        _atomic_write(article_file, draft.article.to_text())
     log.info("待审稿：《%s》 均分 %.2f", draft.article.title, draft.score)
     return DailyResult("awaiting_review", f"待人工审稿：《{draft.article.title}》", out_dir)
 
