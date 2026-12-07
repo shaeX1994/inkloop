@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import zipfile
 from contextlib import closing
 from dataclasses import dataclass
@@ -67,10 +68,18 @@ def _states(snapshot: dict[str, bytes]) -> dict[str, dict[str, Any]]:
     return states
 
 
-def _status(state: dict[str, Any]) -> str:
+def _status(state: dict[str, Any], topic: _Topic) -> str:
+    # 待投递标记优先于草稿 ID：结果未知的写入即使留有 ID 也不能当作完成。
+    if state.get("upload_pending") or state.get("draft_pending"):
+        raise ValueError("存在待投递的旧任务，需先在旧流程完成或人工对账")
     if state.get("draft_media_id"):
         if not isinstance(state["draft_media_id"], str):
             raise ValueError("旧草稿 ID 无效")
+        # 旧流程先记草稿 ID、再核销选题（打勾）、最后写 topic_marked（daily.State.finished）。
+        # 选题已打勾即核销证据（兼容无 topic_marked 的早期检查点）；
+        # 未打勾的中途退出检查点须先在旧流程重试核销或对账，不能当作完整交接。
+        if topic.status != "drafted":
+            raise ValueError("旧草稿已记录但选题未完成核销，须先在旧流程完成核销或对账")
         return "drafted"
     if (
         state.get("review_approved")
@@ -109,10 +118,23 @@ def _link_topics(topics: list[_Topic], states: dict[str, dict[str, Any]]) -> dic
             raise ValueError("一个旧选题被多个检查点占用")
         if state.get("topic") and state["topic"] != topic.title:
             raise ValueError("旧检查点与已领取选题不一致")
-        topic.status = _status(state)
+        topic.status = _status(state, topic)
         linked[day] = topic
         used_ids.add(topic.id)
     return linked
+
+
+def _recheck_imported_drafts(conn: sqlite3.Connection) -> None:
+    """旧版本可能把未核销的草稿导入为已完成；幂等重跑时按当前语义复核。"""
+    rows = conn.execute(
+        "SELECT d.day, c.state_json, t.status FROM legacy_drafts d "
+        "JOIN legacy_checkpoints c ON c.day = d.day "
+        "JOIN tasks t ON t.day = d.day"
+    ).fetchall()
+    for row in rows:
+        state = json.loads(row["state_json"])
+        if state.get("upload_pending") or state.get("draft_pending") or row["status"] != "drafted":
+            raise ValueError("已导入的旧草稿未完成核销或待对账，须先对账并重建迁移副本")
 
 
 def import_legacy_workspace(workspace: Path) -> ImportResult:
@@ -139,6 +161,7 @@ def import_legacy_workspace(workspace: Path) -> ImportResult:
             if previous is not None:
                 if previous["backup_name"] != backup.name:
                     raise ValueError("旧数据已迁移，当前工作区内容与迁移快照不同")
+                _recheck_imported_drafts(conn)
                 return ImportResult(backup, previous["topics_count"], previous["tasks_count"], True)
             if conn.execute("SELECT 1 FROM topics LIMIT 1").fetchone() is not None:
                 raise ValueError("SQLite 已有选题，不能覆盖现有业务状态")

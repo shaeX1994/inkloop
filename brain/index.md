@@ -22,3 +22,4 @@
 - [approval-as-evidence](review-learnings/approval-as-evidence.md)：批准必须绑定稿件版本与账号，并以审稿记录驱动状态流转
 - [migration-snapshot-integrity](review-learnings/migration-snapshot-integrity.md)：迁移快照须覆盖同一时刻的真实源数据并拒绝异常路径
 - [migration-recovery-semantics](review-learnings/migration-recovery-semantics.md)：按旧流程恢复语义导入检查点并固定迁移统计口径
+- [name-based-rules-vs-wrappers](review-learnings/name-based-rules-vs-wrappers.md)：按方法名拦截的 AST 规则会误伤同名包装层，包装层用不同命名
