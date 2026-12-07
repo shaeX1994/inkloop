@@ -160,12 +160,16 @@ class WeChatClient:
 
     def upload_image(self, path: Path) -> str:
         """上传永久图片素材，返回 media_id（草稿封面 thumb_media_id 必须是永久素材）。"""
+        return self.upload_image_bytes(path.name, path.read_bytes())
+
+    def upload_image_bytes(self, filename: str, content: bytes) -> str:
+        """调用前已取得本地图片字节，避免把文件读取失败记成远端结果未知。"""
         token = self._write_token()
         resp = post_multipart(
             f"{API}/material/add_material?access_token={token}&type=image",
             field="media",
-            filename=path.name,
-            content=path.read_bytes(),
+            filename=filename,
+            content=content,
             content_type="image/jpeg",
             opener=self._opener,
             timeout=60,
