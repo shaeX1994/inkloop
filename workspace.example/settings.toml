@@ -22,3 +22,5 @@ judge_model = "gpt-6.2-astra"   # 文章自评模型，按你账号实际可用�
 [feishu]
 # alert_receive_id = "oc_..."  # 机器人所在的告警群 chat_id；也可填用户 open_id
 # alert_receive_id_type = "chat_id"
+# topic_base_token = "basc..." # 已授权给 inkloop 应用的多维表格 token
+# topic_table_id = "tbl..."   # 选题数据表 ID

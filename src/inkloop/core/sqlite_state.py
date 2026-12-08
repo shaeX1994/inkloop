@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS topics (
                           'approved', 'drafted', 'discarded')),
     revision INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS topic_links (
+    record_id TEXT NOT NULL PRIMARY KEY,
+    topic_id TEXT NOT NULL UNIQUE REFERENCES topics(id)
+);
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT NOT NULL PRIMARY KEY,
     day TEXT NOT NULL UNIQUE,
@@ -192,6 +196,16 @@ class SqliteState:
         with closing(self._connect()) as conn:
             conn.executescript(_SCHEMA)
 
+    def has_legacy_migration(self) -> bool:
+        with closing(self._connect()) as conn:
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'legacy_migrations'"
+            ).fetchone()
+            if table is None:
+                return False
+            marker = conn.execute("SELECT 1 FROM legacy_migrations WHERE id = 'v1'").fetchone()
+        return marker is not None
+
     def create_topic(
         self, topic_id: str, title: str, *, priority: int = 0, source: str | None = None
     ) -> Topic:
@@ -221,6 +235,69 @@ class SqliteState:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
         return _topic(row) if row else None
+
+    def list_topics(self) -> list[Topic]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM topics ORDER BY rowid").fetchall()
+        return [_topic(row) for row in rows]
+
+    def get_topic_link(self, record_id: str) -> str | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT topic_id FROM topic_links WHERE record_id = ?", (record_id,)
+            ).fetchone()
+        return str(row["topic_id"]) if row else None
+
+    def list_topic_links(self) -> list[tuple[str, str]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT record_id, topic_id FROM topic_links").fetchall()
+        return [(str(row["record_id"]), str(row["topic_id"])) for row in rows]
+
+    def create_remote_topic(
+        self, record_id: str, title: str, priority: int, source: str | None
+    ) -> Topic:
+        topic_id = f"feishu:{record_id}"
+        if not record_id.strip() or not title.strip():
+            raise ValueError("飞书记录 ID 和选题标题不能为空")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT 1 FROM topics WHERE id = ?", (topic_id,)).fetchone()
+            if existing is not None:
+                raise ValueError("飞书记录 ID 与无关本地选题冲突")
+            conn.execute(
+                "INSERT INTO topics(id, title, priority, source) VALUES (?, ?, ?, ?)",
+                (topic_id, title.strip(), priority, source),
+            )
+            conn.execute(
+                "INSERT INTO topic_links(record_id, topic_id) VALUES (?, ?)",
+                (record_id, topic_id),
+            )
+        return Topic(topic_id, title.strip(), priority, source, "pending", 0)
+
+    def update_pending_topic(
+        self,
+        topic_id: str,
+        expected_revision: int,
+        title: str,
+        priority: int,
+        source: str | None,
+    ) -> Topic | None:
+        """领取前接受飞书编辑；领取后或版本变化时不覆盖本地任务。"""
+        if not title.strip():
+            raise ValueError("选题标题不能为空")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            updated = conn.execute(
+                "UPDATE topics SET title = ?, priority = ?, source = ?, revision = revision + 1 "
+                "WHERE id = ? AND status = 'pending' AND revision = ?",
+                (title.strip(), priority, source, topic_id, expected_revision),
+            )
+            if updated.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
+            if row is None:
+                raise RuntimeError("选题更新失败")
+            return _topic(row)
 
     def get_task(self, task_id: str) -> Task | None:
         with closing(self._connect()) as conn:
@@ -611,22 +688,22 @@ class SqliteState:
             if existing:
                 return _task(existing)
             topic = conn.execute(
-                "SELECT id FROM topics WHERE status = 'pending' "
+                "SELECT id, revision FROM topics WHERE status = 'pending' "
                 "ORDER BY priority DESC, rowid LIMIT 1"
             ).fetchone()
             if topic is None:
                 return None
-            task = Task(uuid4().hex, day, str(topic["id"]), "writing", 0)
+            task = Task(uuid4().hex, day, str(topic["id"]), "writing", int(topic["revision"]))
             updated = conn.execute(
                 "UPDATE topics SET status = 'writing', revision = revision + 1 "
-                "WHERE id = ? AND status = 'pending'",
-                (task.topic_id,),
+                "WHERE id = ? AND status = 'pending' AND revision = ?",
+                (task.topic_id, task.revision),
             )
             if updated.rowcount != 1:
                 raise RuntimeError("选题领取冲突")
             conn.execute(
-                "INSERT INTO tasks(id, day, topic_id, status) VALUES (?, ?, ?, ?)",
-                (task.id, task.day, task.topic_id, task.status),
+                "INSERT INTO tasks(id, day, topic_id, status, revision) VALUES (?, ?, ?, ?, ?)",
+                (task.id, task.day, task.topic_id, task.status, task.revision),
             )
             return task
 
