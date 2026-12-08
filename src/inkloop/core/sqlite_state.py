@@ -434,6 +434,83 @@ class SqliteState:
             )
             return Delivery(delivery_id, review_id, account_id, "ready", None, None, None, None, 0)
 
+    def reapprove_before_remote_write(
+        self,
+        task_id: str,
+        expected_revision: int,
+        *,
+        version_id: str,
+        review_id: str,
+        delivery_id: str,
+        article: Article,
+        account_id: str,
+    ) -> Delivery:
+        """远端写入未开始时用修订稿原子替代旧批准与投递；历史版本与批准保留。
+
+        单事务守卫：已有投递必须仍为 ready（无任何上传/草稿痕迹）且账号一致；
+        无投递（批准提交后崩溃）同样放行——远端必然未写入。任务修订号必须未变。
+        新稿件存为新版本并记录新批准，任务与选题回到 approved，新投递绑定新批准。
+        任一步失败整体回滚，重跑收敛。
+        """
+        payload = json.dumps(article.to_dict(), ensure_ascii=False, sort_keys=True)
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            task_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if task_row is None or task_row["status"] != "approved":
+                raise ValueError("任务当前不处于已批准状态，不能替换审定稿")
+            if task_row["revision"] != expected_revision:
+                raise ValueError("任务状态已变化，请重跑")
+            delivery_row = conn.execute(
+                "SELECT d.* FROM deliveries d "
+                "JOIN reviews r ON r.id = d.review_id "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "WHERE v.task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if delivery_row is not None:
+                if delivery_row["account_id"] != account_id:
+                    raise ValueError("目标公众号账号已变化，须对新账号重新人工批准")
+                if (
+                    delivery_row["status"] != "ready"
+                    or delivery_row["upload_attempt_id"] is not None
+                    or delivery_row["draft_attempt_id"] is not None
+                    or delivery_row["thumb_media_id"] is not None
+                    or delivery_row["draft_media_id"] is not None
+                ):
+                    raise ValueError("远端写入已开始，不能原地替换审定稿")
+            next_number = conn.execute(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM article_versions WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO article_versions(id, task_id, number, article_json) "
+                "VALUES (?, ?, ?, ?)",
+                (version_id, task_id, next_number, payload),
+            )
+            conn.execute(
+                "INSERT INTO reviews(id, version_id, decision, account_id, feedback) "
+                "VALUES (?, ?, 'approved', ?, ?)",
+                (review_id, version_id, account_id, "人工修订后重新批准（远端写入前替代）"),
+            )
+            topic_update = conn.execute(
+                "UPDATE topics SET status = 'approved', revision = revision + 1 "
+                "WHERE id = ? AND status = 'approved' AND revision = ?",
+                (task_row["topic_id"], expected_revision + 1),
+            )
+            task_update = conn.execute(
+                "UPDATE tasks SET status = 'approved', revision = revision + 1 "
+                "WHERE id = ? AND status = 'approved' AND revision = ?",
+                (task_id, expected_revision),
+            )
+            if topic_update.rowcount != 1 or task_update.rowcount != 1:
+                raise RuntimeError("重新批准状态更新冲突")
+            conn.execute(
+                "INSERT INTO deliveries(id, review_id, account_id, status) "
+                "VALUES (?, ?, ?, 'ready')",
+                (delivery_id, review_id, account_id),
+            )
+            return Delivery(delivery_id, review_id, account_id, "ready", None, None, None, None, 0)
+
     def get_delivery(self, delivery_id: str) -> Delivery | None:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM deliveries WHERE id = ?", (delivery_id,)).fetchone()
@@ -790,13 +867,13 @@ class SqliteState:
         return _version(row) if row else None
 
     def delivery_for_task(self, task_id: str) -> Delivery | None:
-        """经审稿记录关联任务的投递；无批准或无投递时返回 None。"""
+        """任务最新批准版本上的投递；修订稿替代后返回新投递，历史保留可查。"""
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT d.* FROM deliveries d "
                 "JOIN reviews r ON r.id = d.review_id "
                 "JOIN article_versions v ON v.id = r.version_id "
-                "WHERE v.task_id = ?",
+                "WHERE v.task_id = ? ORDER BY v.number DESC LIMIT 1",
                 (task_id,),
             ).fetchone()
         return _delivery(row) if row else None
@@ -822,6 +899,9 @@ class SqliteState:
                 "JOIN tasks t ON t.id = v.task_id "
                 "WHERE r.decision = 'approved' AND t.status = 'approved' "
                 "AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.review_id = r.id) "
+                "AND v.number = (SELECT MAX(v2.number) FROM article_versions v2 "
+                "                JOIN reviews r2 ON r2.version_id = v2.id "
+                "                WHERE v2.task_id = v.task_id AND r2.decision = 'approved') "
                 "ORDER BY t.day ASC"
             ).fetchall()
         return [_review(row) for row in rows]
@@ -829,7 +909,8 @@ class SqliteState:
     def retryable_deliveries(self) -> list[Delivery]:
         """已批准且可自动重试的投递（ready/uploaded）；待对账的不自动重发。
 
-        按任务日期先后排序，与旧流程按日重试一致，先处理最旧的稿件。
+        只取任务最新批准版本上的投递：修订稿替代后旧投递保留历史但不再重试，
+        避免把已被替代的旧稿重新发送。按任务日期先后排序，先处理最旧的稿件。
         """
         with closing(self._connect()) as conn:
             rows = conn.execute(
@@ -837,7 +918,11 @@ class SqliteState:
                 "JOIN reviews r ON r.id = d.review_id "
                 "JOIN article_versions v ON v.id = r.version_id "
                 "JOIN tasks t ON t.id = v.task_id "
-                "WHERE d.status IN ('ready', 'uploaded') ORDER BY t.day ASC, d.id ASC"
+                "WHERE d.status IN ('ready', 'uploaded') "
+                "AND v.number = (SELECT MAX(v2.number) FROM article_versions v2 "
+                "                JOIN reviews r2 ON r2.version_id = v2.id "
+                "                WHERE v2.task_id = v.task_id AND r2.decision = 'approved') "
+                "ORDER BY t.day ASC, d.id ASC"
             ).fetchall()
         return [_delivery(row) for row in rows]
 
@@ -853,6 +938,9 @@ class SqliteState:
                 "JOIN article_versions v ON v.id = r.version_id "
                 "JOIN tasks t ON t.id = v.task_id "
                 "WHERE d.status IN ('upload_pending', 'draft_pending') "
+                "AND v.number = (SELECT MAX(v2.number) FROM article_versions v2 "
+                "                JOIN reviews r2 ON r2.version_id = v2.id "
+                "                WHERE v2.task_id = v.task_id AND r2.decision = 'approved') "
                 "ORDER BY t.day ASC, d.id ASC"
             ).fetchall()
         return [_delivery(row) for row in rows]

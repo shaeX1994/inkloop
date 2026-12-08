@@ -313,6 +313,10 @@ def backfill_approved_delivery(store: SqliteState, review_id: str) -> Delivery:
     task = store.get_task(version.task_id) if version else None
     if review is None or version is None or task is None:
         raise ValueError("补建投递失败：批准、稿件或任务记录不完整")
+    latest = store.approved_review_for_task(task.id)
+    if latest is not None and latest.id != review.id:
+        # 修订稿已替代该批准：历史保留但不得补建旧投递，避免旧稿重回发送队列
+        raise ValueError("补建投递失败：该批准已被修订稿替代，请用最新批准补建")
     out_dir = store.path.parent / "out" / task.day
     if not _restore_canonical(out_dir, version.article):
         raise ValueError(

@@ -120,14 +120,62 @@ def test_no_replacement_after_remote_submission(tmp_path: Path) -> None:
     assert store.get_delivery(delivery_id).status == "upload_pending"  # type: ignore[union-attr]
 
 
-def test_ready_delivery_rejects_different_content(tmp_path: Path) -> None:
+def test_ready_delivery_allows_reapproval_before_remote_write(tmp_path: Path) -> None:
+    """远端写入未开始（ready）：同账号修订稿重新批准并替代旧投递，历史保留。"""
     store = _awaiting(tmp_path)
-    approve_review_sqlite(tmp_path / "workspace", "2026-12-05", _article(), "wx-account")
+    old_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    new_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article("改稿"), "wx-account"
+    )
+    assert new_id != old_id
+    task = store.get_task_by_day("2026-12-05")
+    assert task is not None
+    assert task.status == "approved"
+    latest = store.latest_version(task.id)
+    assert latest is not None
+    assert latest.number == 2
+    assert latest.article.title == "改稿"
+    new_delivery = store.get_delivery(new_id)
+    assert new_delivery is not None
+    assert new_delivery.status == "ready"
+    review = store.get_review(new_delivery.review_id)
+    assert review is not None
+    assert review.version_id == latest.id
+    # 历史批准与旧投递保留；canonical 同步为新稿
+    old_delivery = store.get_delivery(old_id)
+    assert old_delivery is not None
+    old_review = store.get_review(old_delivery.review_id)
+    assert old_review is not None
+    assert old_review.decision == "approved"
+    article_file = tmp_path / "workspace" / "out" / "2026-12-05" / "article.md"
+    assert "改稿" in article_file.read_text(encoding="utf-8")
+    # 替代后重试入口只推进新投递，不复活旧投递
+    from inkloop.core.sqlite_publish import retry_approved_deliveries
+
+    retry_approved_deliveries(tmp_path / "workspace", None)
+    assert store.get_delivery(old_id).status == "ready"  # type: ignore[union-attr]
+    # 再次批准新稿内容幂等返回新投递
+    again_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article("改稿"), "wx-account"
+    )
+    assert again_id == new_id
+
+
+def test_uploaded_delivery_rejects_replacement(tmp_path: Path) -> None:
+    """封面已上传（uploaded）后远端写入已开始：修订稿替换仍被拒绝。"""
+    store = _awaiting(tmp_path)
+    delivery_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article(), "wx-account"
+    )
+    pending = store.begin_upload(delivery_id, 0, "up-a")
+    assert pending is not None
+    store.resolve_upload(delivery_id, "up-a", "thumb")
     with pytest.raises(ValueError, match="不能原地替换"):
         approve_review_sqlite(tmp_path / "workspace", "2026-12-05", _article("改稿"), "wx-account")
     task = store.get_task_by_day("2026-12-05")
     assert task is not None
-    assert task.status == "approved"
     latest = store.latest_version(task.id)
     assert latest is not None
     assert latest.number == 1
@@ -165,8 +213,8 @@ def test_crash_after_approval_resumes_delivery(tmp_path: Path) -> None:
     assert resumed.account_id == "wx-account"
 
 
-def test_crash_resume_rejects_changed_article(tmp_path: Path) -> None:
-    """崩溃后用户改稿再提交：补建分支须拒绝不同内容，保留用户文件。"""
+def test_crash_resume_replaces_with_changed_article(tmp_path: Path) -> None:
+    """崩溃后用户改稿再提交：无任何投递即远端未写入，替代批准而非静默发旧稿。"""
     import sqlite3
 
     store = _awaiting(tmp_path)
@@ -175,11 +223,19 @@ def test_crash_resume_rejects_changed_article(tmp_path: Path) -> None:
     )
     with sqlite3.connect(store.path) as conn:
         conn.execute("DELETE FROM deliveries WHERE id = ?", (delivery_id,))
-    with pytest.raises(ValueError, match="不一致"):
-        approve_review_sqlite(
-            tmp_path / "workspace", "2026-12-05", _article("用户改过的稿"), "wx-account"
-        )
-    assert store.delivery_for_task(store.get_task_by_day("2026-12-05").id) is None  # type: ignore[union-attr]
+    new_id, _ = approve_review_sqlite(
+        tmp_path / "workspace", "2026-12-05", _article("用户改过的稿"), "wx-account"
+    )
+    delivery = store.get_delivery(new_id)
+    assert delivery is not None
+    assert delivery.status == "ready"
+    review = store.get_review(delivery.review_id)
+    assert review is not None
+    version = store.get_version(review.version_id)
+    assert version is not None
+    assert version.article.title == "用户改过的稿"
+    article_file = tmp_path / "workspace" / "out" / "2026-12-05" / "article.md"
+    assert "用户改过的稿" in article_file.read_text(encoding="utf-8")
 
 
 def test_revising_same_content_can_be_approved(tmp_path: Path) -> None:

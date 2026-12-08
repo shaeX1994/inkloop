@@ -1,8 +1,9 @@
 """SQLite 人工审稿批准：保存审定稿新版本、绑定账号记录批准、准备投递。
 
-批准永远由人显式发起；模型得分不能代替批准。已上传封面或已提交草稿后
-不能原地替换审定稿，避免本地稿件与远端草稿不一致。批准与投递准备可从中断恢复：
-已批准但缺投递时按原批准账号补建，不重复记录批准。
+批准永远由人显式发起；模型得分不能代替批准。远端写入尚未开始（投递 ready
+且无任何尝试痕迹）时，同账号修订稿可重新批准并原子替代旧投递，历史版本与
+批准保留；已上传封面或已提交草稿后不能替换，避免本地稿件与远端草稿不一致。
+批准与投递准备可从中断恢复：已批准但缺投递时按原批准账号补建，不重复记录批准。
 """
 
 from __future__ import annotations
@@ -17,9 +18,13 @@ from inkloop.core.sqlite_state import ArticleVersion, SqliteState, Task
 
 
 def _atomic_write(path: Path, text: str) -> None:
+    # 独占临时文件 + 失败清理：替换失败不累积残留（与 sqlite_publish 同一协议）
     tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _payload(article: Article) -> str:
@@ -52,11 +57,22 @@ def approve_review_sqlite(
             if approved.account_id != account_id:
                 raise ValueError("目标公众号账号已变化，须对新账号重新人工批准")
             approved_version = store.get_version(approved.version_id)
-            # 用户可能在崩溃后改稿再提交：内容不同须明确拒绝，保留用户文件，不静默发旧稿
+            # 崩溃后用户改稿再提交：尚无任何投递即远端未写入，允许显式替代批准；
+            # 历史版本与批准保留，绝不静默发旧稿
             if approved_version is not None and _payload(approved_version.article) != _payload(
                 article
             ):
-                raise ValueError("本次稿件与已批准版本不一致，请重新走审稿批准流程")
+                replacement = store.reapprove_before_remote_write(
+                    task.id,
+                    task.revision,
+                    version_id=uuid4().hex,
+                    review_id=uuid4().hex,
+                    delivery_id=uuid4().hex,
+                    article=article,
+                    account_id=account_id,
+                )
+                _save_approved_article(workspace, day, article)
+                return replacement.id, task.day
             # 先写 canonical 再建投递：只要投递存在，本地文件就与批准版本一致
             if approved_version is not None:
                 _save_approved_article(workspace, day, approved_version.article)
@@ -77,9 +93,25 @@ def approve_review_sqlite(
         if existing_delivery is not None:
             if existing_delivery.account_id != account_id:
                 raise ValueError("目标公众号账号已变化，须对新账号重新人工批准")
-            if _payload(version.article) != _payload(article):
-                # 内容不同：远端写入已开始则禁止替换；尚未写入也需走重新批准流程
-                raise ValueError("已有批准记录，不能原地替换审定稿")
+            approved = store.approved_review_for_task(task.id)
+            approved_version = store.get_version(approved.version_id) if approved else None
+            approved_article = (
+                approved_version.article if approved_version is not None else version.article
+            )
+            if _payload(approved_article) != _payload(article):
+                # 修订稿替代：存储层单事务守卫只放行远端写入未开始（ready 且无
+                # 任何尝试/素材痕迹）的投递；已开始则拒绝。历史批准保留。
+                replacement = store.reapprove_before_remote_write(
+                    task.id,
+                    task.revision,
+                    version_id=uuid4().hex,
+                    review_id=uuid4().hex,
+                    delivery_id=uuid4().hex,
+                    article=article,
+                    account_id=account_id,
+                )
+                _save_approved_article(workspace, day, article)
+                return replacement.id, task.day
             # 同账号同内容：幂等返回已有投递，不重复发送（无论 ready/待对账/已存草稿）
             return existing_delivery.id, task.day
 
