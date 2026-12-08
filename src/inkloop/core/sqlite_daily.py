@@ -32,16 +32,22 @@ def _write_auto_article(out_dir: Path, text: str) -> None:
 
     .article.auto 标记记录上次自动落盘的内容：当前 article.md 不存在或与标记
     一致时视为未人工编辑，可更新为最新自动稿；不一致说明人工改过，保留。
+    .article.auto.pending 先持久化本次导出意图：article.md 已写而标记未写时
+    中断，重跑凭意图完成对账，不把导出中断误判为人工修改。
     """
     article_file = out_dir / "article.md"
     marker = out_dir / ".article.auto"
+    pending = out_dir / ".article.auto.pending"
+    intent = pending.read_text(encoding="utf-8") if pending.is_file() else None
     last_auto = marker.read_text(encoding="utf-8") if marker.is_file() else None
     if article_file.exists():
         current = article_file.read_text(encoding="utf-8")
-        if current != last_auto:
-            return  # 人工修改过，保留
+        if current not in (last_auto, intent):
+            return  # 人工修改过，保留；导出意图命中的中断状态除外
+    _atomic_write(pending, text)
     _atomic_write(article_file, text)
     _atomic_write(marker, text)
+    pending.unlink(missing_ok=True)
 
 
 def _finished_result(store: SqliteState, task: Task, out_dir: Path) -> DailyResult:
@@ -119,9 +125,15 @@ def _run_task(
         else:
             message = "评审未完成，稿件进度已保存，下次重跑只补评审"
         return DailyResult("failed", message, out_dir)
-    # 崩溃恢复：save_version 已提交但状态未流转时，复用已保存的首版，不重新分配 ID
-    if store.latest_version(task.id) is None:
+    # 进入 awaiting_review 前，最新版本必须与本次返回的稿件一致：
+    # - 无版本：保存首版；
+    # - 最新版即本次稿件（save_version 已提交但状态未流转的崩溃恢复）：复用，不重新分配 ID；
+    # - 最新版是旧导入候选稿而本次重跑生成了新稿：保存为新版本，不能让待审稿指向旧稿。
+    latest = store.latest_version(task.id)
+    if latest is None:
         store.save_version(uuid4().hex, task.id, 1, draft.article)
+    elif latest.article.to_dict() != draft.article.to_dict():
+        store.save_version(uuid4().hex, task.id, latest.number + 1, draft.article)
     updated = store.transition(task.id, task.revision, "awaiting_review")
     if updated is None:
         return DailyResult("failed", "任务状态已变化，请重跑", out_dir)

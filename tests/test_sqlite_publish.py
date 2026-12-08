@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from inkloop.core.article import Article
+from inkloop.core.article import Article, render_html
 from inkloop.core.cover import CoverError
 from inkloop.core.daily import workspace_lock
 from inkloop.core.sqlite_publish import (
@@ -25,6 +25,8 @@ class _Publisher:
         self.find_calls = 0
         self.found: str | None = None
         self.last_article: dict[str, Any] | None = None
+        self.last_find_content: str | None = None
+        self.last_find_digest: str | None = None
 
     def upload_image(self, path: Path) -> str:
         return self.upload_image_bytes(path.name, path.read_bytes())
@@ -38,8 +40,17 @@ class _Publisher:
         self.last_article = article
         return "draft"
 
-    def find_draft(self, title: str, thumb_media_id: str) -> str | None:
+    def find_draft(
+        self,
+        title: str,
+        thumb_media_id: str,
+        *,
+        content: str | None = None,
+        digest: str | None = None,
+    ) -> str | None:
         self.find_calls += 1
+        self.last_find_content = content
+        self.last_find_digest = digest
         return self.found
 
 
@@ -203,6 +214,11 @@ def test_draft_pending_auto_reconciliation(tmp_path: Path, monkeypatch: pytest.M
     found_result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
     assert found_result.status == "done"
     assert publisher.draft_calls == 0
+    # 对账携带批准稿正文与摘要，确认远端草稿身份
+    version = store.get_version("version")
+    assert version is not None
+    assert publisher.last_find_content == render_html(version.article)
+    assert publisher.last_find_digest == version.article.digest
     reconciled = store.get_delivery(delivery_id)
     assert reconciled is not None
     assert reconciled.status == "drafted"

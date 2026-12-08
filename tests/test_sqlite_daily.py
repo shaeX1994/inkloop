@@ -270,6 +270,104 @@ def test_daily_resumes_imported_legacy_checkpoint(tmp_path: Path) -> None:
     assert writer.calls == 0  # 接续旧候选稿，只补评审，不重新生成
 
 
+def test_imported_task_rerun_saves_new_version_when_draft_differs(tmp_path: Path) -> None:
+    """导入任务已有旧候选版本 A，重跑生成新稿 B：待审必须指向 B，不能停在 A。"""
+    import sqlite3
+
+    from inkloop.core.article import Article
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-02")
+    assert task is not None
+    # 模拟迁移导入：候选稿已保存为版本 1，任务仍在 writing，无新式检查点
+    article_a = Article("A稿标题", "封面", "摘要", "正文")
+    store.save_version("v-old", task.id, 1, article_a)
+    legacy = {"candidate": article_a.to_dict(), "round": 0, "phase": "judge"}
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
+            ("2026-12-02", json.dumps(legacy, ensure_ascii=False)),
+        )
+
+    raw_b = RAW.replace("芒市人为什么爱吃苦？", "B稿标题")
+
+    class NewDraftWriter(FakeWriter):
+        def generate(self, prompt: str) -> str:
+            self.calls += 1
+            return raw_b
+
+    class ReviseOnceJudge(FakeJudge):
+        """首轮低分带 must_fix 触发修订，第二轮高分通过。"""
+
+        def __init__(self) -> None:
+            super().__init__([3, 5])
+
+        def judge(self, system: str, user: str) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls == 1:
+                fb = _fb(3)
+                fb["must_fix"] = ["必须改开头"]
+                return fb
+            return _fb(5)
+
+    result = _run(tmp_path / "workspace", writer=NewDraftWriter(), judge=ReviseOnceJudge())
+    assert result.status == "awaiting_review"
+    latest = store.latest_version(task.id)
+    assert latest is not None
+    assert latest.number == 2
+    assert latest.article.title == parse_article(raw_b).title
+    article_file = tmp_path / "workspace" / "out" / "2026-12-02" / "article.md"
+    assert "B稿标题" in article_file.read_text(encoding="utf-8")
+
+
+def test_interrupted_auto_export_recovers_on_rerun(tmp_path: Path) -> None:
+    """article.md 已写而标记未写时中断：重跑凭导出意图完成对账，不误判为人工修改。"""
+    from inkloop.core.article import Article
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-02")
+    assert task is not None
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-02"
+    out_dir.mkdir(parents=True)
+    article_a = Article("A稿标题", "封面", "摘要", "正文")
+    article_b = Article("B稿标题", "封面", "摘要", "正文")
+    # 模拟中断：article.md 已是 A，导出意图已持久化为 A，标记缺失
+    (out_dir / "article.md").write_text(article_a.to_text(), encoding="utf-8")
+    (out_dir / ".article.auto.pending").write_text(article_a.to_text(), encoding="utf-8")
+    # 数据库已保存更好的 B（崩溃前 save_version 已提交）
+    store.save_version("v1", task.id, 1, article_b)
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+    again = _run(tmp_path / "workspace", writer=FakeWriter())
+    assert again.status == "awaiting_review"
+    article_file = out_dir / "article.md"
+    assert "B稿标题" in article_file.read_text(encoding="utf-8")
+    assert (out_dir / ".article.auto").read_text(encoding="utf-8") == article_b.to_text()
+    assert not (out_dir / ".article.auto.pending").exists()
+
+
+def test_human_edit_still_protected_with_pending_marker(tmp_path: Path) -> None:
+    """导出意图存在但文件被人工改成第三稿：保留人工修改，不覆盖。"""
+    from inkloop.core.article import Article
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-02")
+    assert task is not None
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-02"
+    out_dir.mkdir(parents=True)
+    article_a = Article("A稿标题", "封面", "摘要", "正文")
+    article_b = Article("B稿标题", "封面", "摘要", "正文")
+    (out_dir / "article.md").write_text("人工第三稿", encoding="utf-8")
+    (out_dir / ".article.auto.pending").write_text(article_a.to_text(), encoding="utf-8")
+    store.save_version("v1", task.id, 1, article_b)
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+    again = _run(tmp_path / "workspace", writer=FakeWriter())
+    assert again.status == "awaiting_review"
+    assert (out_dir / "article.md").read_text(encoding="utf-8") == "人工第三稿"
+
+
 def test_finished_recovery_updates_unedited_auto_article(tmp_path: Path) -> None:
     """结束态恢复（awaiting_review）也按标记更新未被人工修改的旧自动稿。"""
     store = _store(tmp_path)

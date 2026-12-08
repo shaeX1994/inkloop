@@ -40,6 +40,17 @@ class Publisher(Protocol):
     def upload_image(self, path: Path) -> str: ...
     def upload_image_bytes(self, filename: str, content: bytes) -> str: ...
     def add_draft(self, article: dict[str, Any]) -> str: ...
-    def find_draft(self, title: str, thumb_media_id: str) -> str | None:
-        """分页按标题与本次封面素材核对，返回唯一匹配的草稿。"""
+    def find_draft(
+        self,
+        title: str,
+        thumb_media_id: str,
+        *,
+        content: str | None = None,
+        digest: str | None = None,
+    ) -> str | None:
+        """分页按标题与本次封面素材核对，返回唯一匹配的草稿。
+
+        提供 content/digest 时还须正文与摘要一致才认定是本次批准的草稿；
+        仅标题封面相同不足以确认身份（同素材重试可能留下旧稿）。
+        """
         ...
