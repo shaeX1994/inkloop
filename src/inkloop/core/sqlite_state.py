@@ -769,10 +769,14 @@ class SqliteState:
         return _topic(row) if row else None
 
     def unfinished_tasks(self) -> list[Task]:
-        """跨日恢复：仍在写作或修改中的任务，按日期先后。"""
+        """跨日恢复：写作、修改或待审中的任务，按日期先后。
+
+        待审任务纳入是为了补齐可能中断的本地导出（只对账文件，不重新写作）。
+        """
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE status IN ('writing', 'revising') ORDER BY day ASC"
+                "SELECT * FROM tasks WHERE status IN ('writing', 'revising', 'awaiting_review') "
+                "ORDER BY day ASC"
             ).fetchall()
         return [_task(row) for row in rows]
 

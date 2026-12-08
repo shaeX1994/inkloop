@@ -73,7 +73,8 @@ def test_unfinished_tasks_ordered_by_day(tmp_path: Path) -> None:
     assert [t.day for t in store.unfinished_tasks()] == ["2026-12-05", "2026-12-06"]
     store.save_version("v1", a.id, 1, _article())
     assert store.transition(a.id, a.revision, "awaiting_review") is not None
-    assert [t.day for t in store.unfinished_tasks()] == ["2026-12-06"]
+    # 待审任务仍纳入：跨日恢复要补齐可能中断的本地导出
+    assert [t.day for t in store.unfinished_tasks()] == ["2026-12-05", "2026-12-06"]
 
 
 def test_latest_version_returns_highest_number(tmp_path: Path) -> None:
