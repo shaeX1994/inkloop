@@ -841,6 +841,22 @@ class SqliteState:
             ).fetchall()
         return [_delivery(row) for row in rows]
 
+    def pending_deliveries(self) -> list[Delivery]:
+        """待对账的投递（upload_pending/draft_pending）；不自动重发。
+
+        批量运行单独报告这些记录（附尝试 ID），中断的批准不会被静默搁置。
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT d.* FROM deliveries d "
+                "JOIN reviews r ON r.id = d.review_id "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "JOIN tasks t ON t.id = v.task_id "
+                "WHERE d.status IN ('upload_pending', 'draft_pending') "
+                "ORDER BY t.day ASC, d.id ASC"
+            ).fetchall()
+        return [_delivery(row) for row in rows]
+
 
 def _topic(row: sqlite3.Row) -> Topic:
     return Topic(

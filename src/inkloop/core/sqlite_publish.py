@@ -308,6 +308,8 @@ def retry_approved_deliveries(
     先幂等补建「已批准但缺投递」的记录（record_review 提交后、prepare_delivery 前
     崩溃的情形），按原批准账号补建，不重复批准；补建前恢复 canonical 导出，
     人工改稿保留原文件并报告冲突。逐篇隔离失败（含写锁超时），不中止本次运行。
+    待对账的投递不自动重发，但逐篇报告（附尝试 ID）：尝试持久化后中断的
+    批准不会在后续批量运行中被静默搁置。
     """
     store = SqliteState(workspace)
     backfill_failures: list[DailyResult] = []
@@ -320,10 +322,19 @@ def retry_approved_deliveries(
             failure = DailyResult("failed", "补建投递失败")
         if failure is not None:
             backfill_failures.append(failure)
-    return backfill_failures + [
+    results = backfill_failures + [
         _retry_one(workspace, delivery.id, publisher, author)
         for delivery in store.retryable_deliveries()
     ]
+    for delivery in store.pending_deliveries():
+        attempt = delivery.upload_attempt_id or delivery.draft_attempt_id or ""
+        results.append(
+            DailyResult(
+                "needs_reconciliation",
+                f"待人工核对（尝试 ID：{attempt}）；核对前不自动重发",
+            )
+        )
+    return results
 
 
 def _checked_resolution(media_id: str | None, confirmed_absent: bool, attempt_id: str) -> None:

@@ -316,25 +316,20 @@ def test_local_failure_recovery_never_starts_new_write(
     assert store.begin_draft(delivery_id, done_upload.revision, "dr-a") is not None
     out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
     (out_dir / "article.html").mkdir(parents=True)
+    # 在本地准备期间（入口快照之后、_send_steps 读状态之前）注入人工核销：
+    # 快照是 draft_pending（允许恢复豁免），读到的状态已是 uploaded
+    real_render = render_html
 
-    class ResolvingPublisher(_Publisher):
-        def find_draft(
-            self,
-            title: str,
-            thumb_media_id: str,
-            *,
-            content: str | None = None,
-            digest: str | None = None,
-        ) -> str | None:
-            self.find_calls += 1
-            # 模拟人工在自动对账前已确认远端不存在：状态回到 uploaded
-            store.resolve_draft(delivery_id, "dr-a", None, confirmed_absent=True)
-            return None
+    def racing_render(article: Article) -> str:
+        store.resolve_draft(delivery_id, "dr-a", None, confirmed_absent=True)
+        return real_render(article)
 
-    publisher = ResolvingPublisher()
+    monkeypatch.setattr("inkloop.core.sqlite_publish.render_html", racing_render)
+    publisher = _Publisher()
     result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
     assert result.status == "failed"
-    assert publisher.draft_calls == 0  # 恢复豁免绝不发起新写入
+    assert publisher.draft_calls == 0  # local_preparation_failed 守卫阻止新草稿
+    assert publisher.find_calls == 0  # 状态已非 pending，不走对账
     current = store.get_delivery(delivery_id)
     assert current is not None
     assert current.status == "uploaded"
@@ -550,6 +545,25 @@ def test_publish_rejects_mismatched_account(
     assert result.status == "failed"
     assert "账号" in result.message
     assert store.get_delivery(delivery_id).status == "ready"  # type: ignore[union-attr]
+
+
+def test_batch_surfaces_pending_deliveries_with_attempt_id(tmp_path: Path) -> None:
+    """待对账投递不自动重发，但批量运行逐篇报告尝试 ID，不静默搁置。"""
+    store, delivery_id = _approved(tmp_path)
+    assert store.begin_upload(delivery_id, 0, "up-stranded") is not None
+    publisher = _Publisher()
+    results = retry_approved_deliveries(tmp_path / "workspace", publisher)
+    assert len(results) == 1
+    assert results[0].status == "needs_reconciliation"
+    assert "up-stranded" in results[0].message
+    assert publisher.upload_calls == 0  # 绝不自动重发
+    assert publisher.draft_calls == 0
+    # 人工核销后不再报告
+    resolve_delivery_upload(
+        tmp_path / "workspace", delivery_id, "up-stranded", None, confirmed_absent=True
+    )
+    again = retry_approved_deliveries(tmp_path / "workspace", publisher)
+    assert all(r.status != "needs_reconciliation" for r in again)
 
 
 def test_missing_delivery_and_resolution_validation(tmp_path: Path) -> None:
