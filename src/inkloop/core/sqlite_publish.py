@@ -66,7 +66,14 @@ def _failure_result(
         if status == "needs_reconciliation"
         else ""
     )
-    return DailyResult(status, f"存草稿失败：{message}{attempt}。文章与封面在 {out_dir}", out_dir)
+    return DailyResult(
+        status,
+        f"存草稿失败：{message}{attempt}。文章与封面在 {out_dir}",
+        out_dir,
+        delivery_id=delivery_id if status == "needs_reconciliation" else None,
+        delivery_stage=stage or None,
+        attempt_id=pending_id,
+    )
 
 
 def _prepare_cover(out_dir: Path, article: Article, topic_title: str, delivery_id: str) -> Path:
@@ -302,12 +309,28 @@ def backfill_approved_delivery(store: SqliteState, review_id: str) -> Delivery:
     return store.prepare_delivery(uuid4().hex, review.id, review.account_id)
 
 
+def _delivery_out_dir(store: SqliteState, delivery: Delivery) -> Path | None:
+    """投递关联任务的目录：告警按稿件区分。"""
+    review = store.get_review(delivery.review_id)
+    version = store.get_version(review.version_id) if review else None
+    task = store.get_task(version.task_id) if version else None
+    return store.path.parent / "out" / task.day if task else None
+
+
+def _backfill_out_dir(store: SqliteState, review_id: str) -> Path | None:
+    """补建失败结果的任务目录：告警按稿件区分，不同日期不合并。"""
+    review = store.get_review(review_id)
+    version = store.get_version(review.version_id) if review else None
+    task = store.get_task(version.task_id) if version else None
+    return store.path.parent / "out" / task.day if task else None
+
+
 def _backfill_one(store: SqliteState, review_id: str) -> DailyResult | None:
-    """自动补建的逐篇包装：失败转为结果，不抛出。"""
+    """自动补建的逐篇包装：失败转为结果（保留任务身份），不抛出。"""
     try:
         backfill_approved_delivery(store, review_id)
     except ValueError as e:
-        return DailyResult("failed", str(e))
+        return DailyResult("failed", str(e), _backfill_out_dir(store, review_id))
     return None
 
 
@@ -331,7 +354,7 @@ def retry_approved_deliveries(
         except Exception as e:  # noqa: BLE001 - 逐篇隔离，返回安全失败结果供 CLI 告警
             log.warning("补建投递失败")
             log.debug("失败类型：%s", type(e).__name__)
-            failure = DailyResult("failed", "补建投递失败")
+            failure = DailyResult("failed", "补建投递失败", _backfill_out_dir(store, review.id))
         if failure is not None:
             backfill_failures.append(failure)
     retryable = store.retryable_deliveries()
@@ -351,6 +374,10 @@ def retry_approved_deliveries(
                 "needs_reconciliation",
                 f"投递 {delivery.id} 的{stage}结果待人工核对"
                 f"（尝试 ID：{attempt}）；核对前不自动重发",
+                _delivery_out_dir(store, delivery),
+                delivery_id=delivery.id,
+                delivery_stage=stage,
+                attempt_id=attempt,
             )
         )
     return results

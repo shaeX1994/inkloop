@@ -459,8 +459,22 @@ def _report_publish_result(
         )
         task_date = day or out_date or parent_date
         article_id = None if out_date else _safe_article_id(out_dir)
+        extra_detail = None
+        if result.delivery_id:
+            # 结构化投递身份：不同投递分别告警，同一投递同一次尝试仍去重
+            article_id = f"{result.delivery_id}:{result.attempt_id or ''}"
+            extra_detail = (
+                f"{result.delivery_stage or '远端写入'}待核对，"
+                f"尝试 ID {result.attempt_id or '未知'}"
+            )
         _alert_unattended_failure(
-            settings, secrets, "publish", result.status, task_date=task_date, article_id=article_id
+            settings,
+            secrets,
+            "publish",
+            result.status,
+            task_date=task_date,
+            article_id=article_id,
+            extra_detail=extra_detail,
         )
         level = logging.ERROR
 
@@ -477,6 +491,7 @@ def _alert_unattended_failure(
     task_date: str | None = None,
     display_detail: str | None = None,
     article_id: str | None = None,
+    extra_detail: str | None = None,
 ) -> None:
     """无人值守普通失败告警：稳定事件键按事件逐条去重，发送失败只记录不改变任务结果。"""
     if secrets.feishu is None or settings.feishu.alert_receive_id is None:
@@ -491,6 +506,8 @@ def _alert_unattended_failure(
     message = f"inkloop：无人值守任务失败（{category}），日期 {event_date}，状态 {displayed_detail}"
     if article_id:
         message += f"，稿件 {article_id}"
+    if extra_detail:
+        message += f"；{extra_detail}"
     message += "。请检查配置或 API。"
     try:
         _send_alert_once(
@@ -604,11 +621,23 @@ def cmd_draft_retry(args: argparse.Namespace) -> int:
     return _store_approved(args.day)
 
 
+def _existing_delivery_for_day(day: str) -> str:
+    """只查已有投递，绝不补建：对账命令即使拒绝也不改变未来投递行为。"""
+    store = SqliteState(workspace_path())
+    task = store.get_task_by_day(day)
+    if task is None:
+        raise ValueError("该日期没有任务")
+    delivery = store.delivery_for_task(task.id)
+    if delivery is None:
+        raise ValueError("该日期没有投递记录；如需补建请运行 draft-retry")
+    return delivery.id
+
+
 def _resolve_pending(args: argparse.Namespace, *, upload: bool) -> int:
     resolve = resolve_delivery_upload if upload else resolve_delivery_draft
     kind = "封面素材" if upload else "公众号草稿"
     try:
-        delivery_id = _delivery_for_day(args.day)
+        delivery_id = _existing_delivery_for_day(args.day)
         resolve(
             workspace_path(),
             delivery_id,

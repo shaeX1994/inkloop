@@ -399,3 +399,51 @@ def test_store_approved_generic_exception_alerts(
     monkeypatch.setattr(cli, "publish_delivery", boom)
     assert cli._store_approved("2025-01-01") == 1
     assert calls == [("publish", "exception", "2025-01-01")]
+
+
+def test_pending_alerts_distinguished_by_delivery_and_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """两个待对账投递分别告警（事件键含投递与尝试），正文附对账信息；同尝试去重。"""
+    settings = Settings(
+        gemini=GeminiSettings(writer_model="gemini-test"),
+        feishu=FeishuSettings(alert_receive_id="oc_test"),
+    )
+    secrets = Secrets(feishu=FeishuSecrets(app_id="cli_test", app_secret=SecretStr("secret")))
+    sent: list[dict[str, Any]] = []
+
+    class FakeNotifier:
+        def __init__(self, app_id: str, app_secret: SecretStr) -> None:
+            pass
+
+        def send_text(self, target: str, target_type: str, message: str, *, event_key: str) -> str:
+            sent.append({"message": message, "key": event_key})
+            return "om_test"
+
+    monkeypatch.setattr(cli, "workspace_path", lambda: tmp_path)
+    monkeypatch.setattr(cli, "FeishuNotifier", FakeNotifier)
+    first = DailyResult(
+        "needs_reconciliation",
+        "m1",
+        delivery_id="delivery-a",
+        delivery_stage="封面上传",
+        attempt_id="up-a",
+    )
+    second = DailyResult(
+        "needs_reconciliation",
+        "m2",
+        delivery_id="delivery-b",
+        delivery_stage="草稿提交",
+        attempt_id="dr-b",
+    )
+    assert cli._report_publish_result(first, settings, secrets) == 2
+    assert cli._report_publish_result(second, settings, secrets) == 2
+    assert len(sent) == 2  # 不同投递不合并
+    assert sent[0]["key"] != sent[1]["key"]
+    assert "delivery-a" in sent[0]["message"]
+    assert "up-a" in sent[0]["message"]
+    assert "封面上传" in sent[0]["message"]
+    assert "dr-b" in sent[1]["message"]
+    # 同一投递同一次尝试重复运行仍去重
+    assert cli._report_publish_result(first, settings, secrets) == 2
+    assert len(sent) == 2

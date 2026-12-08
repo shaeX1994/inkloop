@@ -69,7 +69,7 @@ def test_upload_resolve_requires_explicit_remote_result(
 ) -> None:
     seen: dict[str, Any] = {}
     ws = tmp_path / "ws"
-    monkeypatch.setattr(cli, "_delivery_for_day", lambda day: f"delivery-{day}")
+    monkeypatch.setattr(cli, "_existing_delivery_for_day", lambda day: f"delivery-{day}")
 
     def resolve(
         workspace: Path,
@@ -120,7 +120,7 @@ def test_review_commands_report_busy_without_traceback(
         raise Busy("另一个任务正在运行")
 
     monkeypatch.setattr(cli, "approve_review_sqlite", busy)
-    monkeypatch.setattr(cli, "_delivery_for_day", lambda day: "delivery-1")
+    monkeypatch.setattr(cli, "_existing_delivery_for_day", lambda day: "delivery-1")
     monkeypatch.setattr(cli, "resolve_delivery_upload", busy)
     assert cli.main(["review-approve", "2026-12-03", "--file", str(reviewed)]) == 1
     assert (
@@ -189,6 +189,21 @@ def test_manual_backfill_restores_canonical_article(workspace_dir: Path) -> None
     assert store.delivery_for_task(task.id) is not None
     # 幂等：再取返回同一投递
     assert cli._delivery_for_day("2026-12-03") == delivery_id
+
+
+def test_resolve_command_never_backfills_delivery(workspace_dir: Path) -> None:
+    """对账命令只查已有投递：无投递时拒绝，不产生未来可发送的补建副作用。"""
+    store = _approved_without_delivery(workspace_dir)
+    assert (
+        cli.main(
+            ["upload-resolve", "2026-12-03", "--attempt-id", "attempt-a", "--confirmed-absent"]
+        )
+        == 1
+    )
+    task = store.get_task_by_day("2026-12-03")
+    assert task is not None
+    assert store.delivery_for_task(task.id) is None  # 拒绝的命令不创建投递
+    assert not (workspace_dir / "out" / "2026-12-03" / "article.md").exists()
 
 
 def test_manual_backfill_keeps_human_edit_and_refuses(workspace_dir: Path) -> None:

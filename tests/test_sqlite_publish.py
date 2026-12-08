@@ -526,6 +526,25 @@ def test_backfill_isolates_lock_failure_and_continues(tmp_path: Path) -> None:
     assert store.delivery_for_task(store.get_task_by_day("2026-12-05").id) is None  # type: ignore[union-attr]
 
 
+def test_backfill_failures_keep_task_identity(tmp_path: Path) -> None:
+    """不同日期的补建失败保留各自任务目录，告警不合并；同任务重复仍去重。"""
+    store = _approved_without_delivery(tmp_path, day="2026-12-05")
+    store.create_topic("topic2", "选题二")
+    task2 = store.claim_next("2026-12-06")
+    assert task2 is not None
+    store.save_version("version2", task2.id, 1, Article("标题二", "封面二", "摘要", "正文"))
+    assert store.transition(task2.id, task2.revision, "awaiting_review") is not None
+    store.record_review("review2", "version2", "approved", "account")
+    for day in ("2026-12-05", "2026-12-06"):
+        out_dir = tmp_path / "workspace" / "out" / day
+        out_dir.mkdir(parents=True)
+        (out_dir / "article.md").write_text(f"人工稿 {day}", encoding="utf-8")
+    results = retry_approved_deliveries(tmp_path / "workspace", None)
+    failures = [r for r in results if r.status == "failed" and "冲突" in r.message]
+    assert len(failures) == 2
+    assert {r.out_dir.name for r in failures if r.out_dir} == {"2026-12-05", "2026-12-06"}
+
+
 def test_publish_rejects_mismatched_account(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
