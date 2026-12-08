@@ -89,7 +89,7 @@ def test_publish_creates_cover_html_and_draft(
     assert publisher.last_article["author"] == "作者"
     out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
     assert (out_dir / "article.html").is_file()
-    assert (out_dir / "cover.jpg").is_file()
+    assert (out_dir / f"cover.{delivery_id}.jpg").is_file()
     done = store.get_delivery(delivery_id)
     assert done is not None
     assert done.status == "drafted"
@@ -124,7 +124,7 @@ def test_cover_regenerates_when_phrase_changes_or_file_corrupt(
     first = publish_delivery(tmp_path / "workspace", delivery_id, FailUpload())
     assert first.status == "failed"
     assert made == ["封面短语"]
-    cover = tmp_path / "workspace" / "out" / "2026-12-05" / "cover.jpg"
+    cover = tmp_path / "workspace" / "out" / "2026-12-05" / f"cover.{delivery_id}.jpg"
     cover.write_bytes(b"")
     second = publish_delivery(tmp_path / "workspace", delivery_id, FailUpload())
     assert second.status == "failed"
@@ -185,7 +185,7 @@ def test_ip_unlisted_and_unknown_result_classification(
 
     uncertain = publish_delivery(tmp_path / "workspace", delivery_id, Uncertain())
     assert uncertain.status == "needs_reconciliation"
-    assert "待核对尝试 ID" in uncertain.message
+    assert "待核对（尝试 ID" in uncertain.message
     pending = store.get_delivery(delivery_id)
     assert pending is not None
     assert pending.status == "upload_pending"
@@ -274,7 +274,7 @@ def test_pending_recovery_independent_of_local_html_failure(tmp_path: Path) -> N
     miss.found = None
     miss_result = publish_delivery(tmp_path / "second" / "workspace", delivery2, miss)
     assert miss_result.status == "needs_reconciliation"
-    assert "待核对尝试 ID" in miss_result.message
+    assert "待核对（尝试 ID" in miss_result.message
 
     # upload_pending 同样不依赖本地 HTML：返回待对账诊断，不自动重发
     store3, delivery3 = _approved(tmp_path / "third")
@@ -297,7 +297,7 @@ def test_mkdir_failure_still_reaches_pending_diagnostic(tmp_path: Path) -> None:
     publisher = _Publisher()
     result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
     assert result.status == "needs_reconciliation"
-    assert "待核对尝试 ID" in result.message
+    assert "待核对（尝试 ID" in result.message
     assert publisher.upload_calls == 0
 
 
@@ -451,7 +451,9 @@ def test_batch_does_not_double_report_delivery_entering_pending_this_run(
     results = retry_approved_deliveries(tmp_path / "workspace", publisher)
     assert len(results) == 1  # 重试诊断已含尝试 ID，不再追加待对账报告
     assert results[0].status == "needs_reconciliation"
-    assert "待核对尝试 ID" in results[0].message
+    assert "待核对" in results[0].message
+    assert delivery_id in results[0].message  # 唯一保留的结果携带投递身份
+    assert "封面上传" in results[0].message  # 与阶段
     assert publisher.upload_calls == 1
     current = store.get_delivery(delivery_id)
     assert current is not None
