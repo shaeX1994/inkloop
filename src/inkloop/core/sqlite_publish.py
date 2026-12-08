@@ -47,25 +47,36 @@ def _failure_result(
     )
     current = store.get_delivery(delivery_id)
     pending_id = None
+    stage = ""
     if current is not None:
         if current.status == "upload_pending":
             pending_id = current.upload_attempt_id
+            stage = "封面上传"
         elif current.status == "draft_pending":
             pending_id = current.draft_attempt_id
+            stage = "草稿提交"
     if isinstance(error, DefiniteWriteFailure) and error.error_code == IP_NOT_LISTED:
         status = "ip_unlisted"
     elif pending_id is not None:
         status = "needs_reconciliation"
     else:
         status = "failed"
-    attempt = f"；待核对尝试 ID：{pending_id}" if status == "needs_reconciliation" else ""
+    attempt = (
+        f"；投递 {delivery_id} 的{stage}结果待核对（尝试 ID：{pending_id}）"
+        if status == "needs_reconciliation"
+        else ""
+    )
     return DailyResult(status, f"存草稿失败：{message}{attempt}。文章与封面在 {out_dir}", out_dir)
 
 
-def _prepare_cover(out_dir: Path, article: Article, topic_title: str) -> Path:
-    """封面短语变化或图片损坏时重建；生成失败抛 CoverError 由调用方分类。"""
-    cover = out_dir / "cover.jpg"
-    marker = out_dir / "cover.phrase"
+def _prepare_cover(out_dir: Path, article: Article, topic_title: str, delivery_id: str) -> Path:
+    """封面短语变化或图片损坏时重建；生成失败抛 CoverError 由调用方分类。
+
+    封面按投递隔离（cover.<投递ID>.jpg）：过渡期旧流程共用 cover.jpg，
+    各自准备不替换对方即将上传的文件。
+    """
+    cover = out_dir / f"cover.{delivery_id}.jpg"
+    marker = out_dir / f"cover.{delivery_id}.phrase"
     cached_phrase = marker.read_text(encoding="utf-8") if marker.is_file() else None
     if cached_phrase != article.cover_phrase or not is_valid_jpeg(cover):
         tmp = cover.with_name(f"cover.{uuid4().hex}.jpg")
@@ -129,7 +140,7 @@ def _send_steps(
 
 
 def _prepare_products(
-    out_dir: Path, article: Article, topic_title: str, *, need_cover: bool
+    out_dir: Path, article: Article, topic_title: str, delivery_id: str, *, need_cover: bool
 ) -> tuple[Path | None, str | None]:
     """落盘 HTML；仅 ready 状态发送前要求有效封面，其余状态不阻断恢复。"""
     content = render_html(article)  # 后续排版器接在这里、微信提交之前
@@ -137,7 +148,7 @@ def _prepare_products(
     if not need_cover:
         return None, None
     try:
-        return _prepare_cover(out_dir, article, topic_title), None
+        return _prepare_cover(out_dir, article, topic_title, delivery_id), None
     except CoverError as e:
         return None, f"封面生成失败：{e}"
 
@@ -175,7 +186,7 @@ def publish_delivery(
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         cover, local_error = _prepare_products(
-            out_dir, article, topic_title, need_cover=delivery.status == "ready"
+            out_dir, article, topic_title, delivery_id, need_cover=delivery.status == "ready"
         )
     except OSError as e:
         # 本地准备失败（目录创建或 article.html 被占用）：待对账恢复不依赖本地
