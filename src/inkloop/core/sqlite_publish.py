@@ -246,12 +246,25 @@ def _retry_one(
 def retry_approved_deliveries(
     workspace: Path, publisher: Publisher | None, *, author: str = ""
 ) -> list[DailyResult]:
-    """按任务日期先后重试可自动重试的投递；单篇失败不阻断其他稿件。"""
+    """按任务日期先后重试可自动重试的投递；单篇失败不阻断其他稿件。
+
+    待对账的投递不自动重发，但逐篇报告（附尝试 ID）：尝试持久化后中断的
+    批准不会在后续批量运行中被静默搁置。
+    """
     store = SqliteState(workspace)
-    return [
+    results = [
         _retry_one(workspace, delivery.id, publisher, author)
         for delivery in store.retryable_deliveries()
     ]
+    for delivery in store.pending_deliveries():
+        attempt = delivery.upload_attempt_id or delivery.draft_attempt_id or ""
+        results.append(
+            DailyResult(
+                "needs_reconciliation",
+                f"待人工核对（尝试 ID：{attempt}）；核对前不自动重发",
+            )
+        )
+    return results
 
 
 def _checked_resolution(media_id: str | None, confirmed_absent: bool, attempt_id: str) -> None:
