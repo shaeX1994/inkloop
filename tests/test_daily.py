@@ -87,6 +87,8 @@ class FakeJudge:
 
 
 class FakePublisher:
+    account_id = "account"
+
     def __init__(
         self, fail: bool = False, existing: str | None = None, uncertain: bool = False
     ) -> None:

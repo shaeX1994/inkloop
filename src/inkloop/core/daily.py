@@ -255,6 +255,10 @@ class DailyResult:
     message: str
     out_dir: Path | None = None
     recovery_failures: list[DailyResult] = field(default_factory=list)
+    # 待对账告警的结构化身份：同一投递同一次尝试重复运行去重，不同投递分别告警
+    delivery_id: str | None = None
+    delivery_stage: str | None = None
+    attempt_id: str | None = None
 
 
 def run_daily(

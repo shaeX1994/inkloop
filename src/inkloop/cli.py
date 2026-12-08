@@ -31,20 +31,19 @@ from inkloop.config import (
 )
 from inkloop.core.article import ArticleError, parse_article
 from inkloop.core.cover import find_songti
-from inkloop.core.daily import (
-    Busy,
-    DailyResult,
-    approve_review,
-    next_topic,
-    pending_review_count,
-    publish_approved,
-    resolve_draft,
-    resolve_upload,
-    retry_approved,
-    run_daily,
-)
+from inkloop.core.daily import Busy, DailyResult
+from inkloop.core.sqlite_daily import run_daily_sqlite
 from inkloop.core.sqlite_import import import_legacy_workspace, rebuild_legacy_import
 from inkloop.core.sqlite_migration import create_legacy_backup
+from inkloop.core.sqlite_publish import (
+    backfill_approved_delivery,
+    publish_delivery,
+    resolve_delivery_draft,
+    resolve_delivery_upload,
+    retry_approved_deliveries,
+)
+from inkloop.core.sqlite_review import approve_review_sqlite
+from inkloop.core.sqlite_state import SqliteState
 from inkloop.redaction import redact, setup_logging
 
 log = logging.getLogger("inkloop")
@@ -283,9 +282,11 @@ def cmd_preflight(_: argparse.Namespace) -> int:
             pass
     checks.append((font_ready, "找到宋体字体" if font_ready else "没有可用的中文宋体，封面会失败"))
     ws = workspace_path()
-    has_topic = next_topic(ws / "topics.md") is not None
-    checks.append((has_topic, "有待写选题" if has_topic else "topics.md 里没有待写选题"))
-    pending = pending_review_count(ws)
+    store = SqliteState(ws)
+    store.initialize()
+    has_topic = store.next_pending_topic() is not None
+    checks.append((has_topic, "有待写选题" if has_topic else "SQLite 里没有待写选题"))
+    pending = store.pending_review_count()
     room = pending < settings.pipeline.max_pending_review
     checks.append(
         (
@@ -311,7 +312,8 @@ def cmd_daily(_: argparse.Namespace) -> int:
         log.error("%s", e)  # noqa: TRY400 - ConfigError 已是可读提示，堆栈无用且可能更长
         return 1
     try:
-        retries = retry_approved(
+        SqliteState(workspace_path()).initialize()
+        retries = retry_approved_deliveries(
             workspace_path(), _wechat_client(secrets, settings), author=settings.wechat.author
         )
         retry_failed = False
@@ -354,7 +356,7 @@ def cmd_daily(_: argparse.Namespace) -> int:
         )
         return 1
     try:
-        result = run_daily(
+        result = run_daily_sqlite(
             workspace_path(),
             writer=writer,
             judge=judge,
@@ -388,6 +390,22 @@ def cmd_daily(_: argparse.Namespace) -> int:
     return 0 if level == logging.INFO and not retry_failed and not recovery_failed else 2
 
 
+def _delivery_for_day(day: str) -> str:
+    store = SqliteState(workspace_path())
+    task = store.get_task_by_day(day)
+    if task is None:
+        raise ValueError("该日期没有任务")
+    delivery = store.delivery_for_task(task.id)
+    if delivery is None:
+        # 已批准但缺投递（崩溃恢复）：按原批准账号幂等补建；
+        # 与自动入口同一守卫——先恢复 canonical，人工改稿冲突时不建投递
+        approved = store.approved_review_for_task(task.id)
+        if approved is None:
+            raise ValueError("该日期没有已批准的投递")
+        delivery = backfill_approved_delivery(store, approved.id)
+    return delivery.id
+
+
 def _store_approved(day: str) -> int:
     try:
         settings, secrets = load_settings(), load_secrets()
@@ -399,8 +417,12 @@ def _store_approved(day: str) -> int:
         return 1
 
     try:
-        result = publish_approved(
-            workspace_path(), day, _wechat_client(secrets, settings), author=settings.wechat.author
+        delivery_id = _delivery_for_day(day)
+        result = publish_delivery(
+            workspace_path(),
+            delivery_id,
+            _wechat_client(secrets, settings),
+            author=settings.wechat.author,
         )
     except (ConfigError, ValueError) as e:
         log.error("无法存入已审核稿：%s", e)  # noqa: TRY400 - 配置或输入错误只需可读提示
@@ -437,8 +459,22 @@ def _report_publish_result(
         )
         task_date = day or out_date or parent_date
         article_id = None if out_date else _safe_article_id(out_dir)
+        extra_detail = None
+        if result.delivery_id:
+            # 结构化投递身份：不同投递分别告警，同一投递同一次尝试仍去重
+            article_id = f"{result.delivery_id}:{result.attempt_id or ''}"
+            extra_detail = (
+                f"{result.delivery_stage or '远端写入'}待核对，"
+                f"尝试 ID {result.attempt_id or '未知'}"
+            )
         _alert_unattended_failure(
-            settings, secrets, "publish", result.status, task_date=task_date, article_id=article_id
+            settings,
+            secrets,
+            "publish",
+            result.status,
+            task_date=task_date,
+            article_id=article_id,
+            extra_detail=extra_detail,
         )
         level = logging.ERROR
 
@@ -455,6 +491,7 @@ def _alert_unattended_failure(
     task_date: str | None = None,
     display_detail: str | None = None,
     article_id: str | None = None,
+    extra_detail: str | None = None,
 ) -> None:
     """无人值守普通失败告警：稳定事件键按事件逐条去重，发送失败只记录不改变任务结果。"""
     if secrets.feishu is None or settings.feishu.alert_receive_id is None:
@@ -469,6 +506,8 @@ def _alert_unattended_failure(
     message = f"inkloop：无人值守任务失败（{category}），日期 {event_date}，状态 {displayed_detail}"
     if article_id:
         message += f"，稿件 {article_id}"
+    if extra_detail:
+        message += f"；{extra_detail}"
     message += "。请检查配置或 API。"
     try:
         _send_alert_once(
@@ -508,7 +547,7 @@ def _alert_ip_unlisted(settings: Settings, secrets: Secrets) -> None:
 
 
 def _alert_review_backlog(settings: Settings, secrets: Secrets) -> None:
-    pending = pending_review_count(workspace_path())
+    pending = SqliteState(workspace_path()).pending_review_count()
     today = datetime.now(ZoneInfo(settings.schedule.timezone)).date().isoformat()
     try:
         _send_alert_once(
@@ -566,9 +605,12 @@ def _send_alert_once(
 def cmd_review_approve(args: argparse.Namespace) -> int:
     """明确批准人工修订稿，然后尝试存入公众号草稿箱。"""
     try:
+        secrets = load_secrets()
         reviewed = parse_article(Path(args.file).read_text(encoding="utf-8"))
-        approve_review(workspace_path(), args.day, reviewed)
-    except (OSError, ValueError, ArticleError, Busy) as e:
+        if secrets.wechat is None:
+            raise ValueError("缺少公众号配置，无法绑定批准账号")
+        approve_review_sqlite(workspace_path(), args.day, reviewed, secrets.wechat.app_id)
+    except (ConfigError, OSError, ValueError, ArticleError, Busy) as e:
         log.error("无法批准审稿：%s", e)  # noqa: TRY400 - 输入错误只需可读提示
         return 1
     return _store_approved(args.day)
@@ -579,21 +621,58 @@ def cmd_draft_retry(args: argparse.Namespace) -> int:
     return _store_approved(args.day)
 
 
+def _existing_delivery_for_day(day: str) -> str:
+    """只查已有投递，绝不补建：对账命令即使拒绝也不改变未来投递行为。"""
+    store = SqliteState(workspace_path())
+    task = store.get_task_by_day(day)
+    if task is None:
+        raise ValueError("该日期没有任务")
+    delivery = store.delivery_for_task(task.id)
+    if delivery is None:
+        raise ValueError("该日期没有投递记录；如需补建请运行 draft-retry")
+    return delivery.id
+
+
 def _resolve_pending(args: argparse.Namespace, *, upload: bool) -> int:
-    resolve = resolve_upload if upload else resolve_draft
+    resolve = resolve_delivery_upload if upload else resolve_delivery_draft
     kind = "封面素材" if upload else "公众号草稿"
     try:
+        delivery_id = _existing_delivery_for_day(args.day)
         resolve(
             workspace_path(),
-            args.day,
-            args.media_id,
+            delivery_id,
             args.attempt_id,
+            args.media_id,
             confirmed_absent=args.confirmed_absent,
         )
     except (OSError, ValueError, Busy) as e:
         log.error("%s对账失败：%s", kind, e)  # noqa: TRY400 - 输入错误只需可读提示
         return 1
     log.info("%s对账已记录；需要时运行 draft-retry", kind)
+    return 0
+
+
+def cmd_delivery_status(args: argparse.Namespace) -> int:
+    """输出某日投递的当前状态与待对账尝试 ID（SQLite 为唯一来源）。"""
+    try:
+        store = SqliteState(workspace_path())
+        store.initialize()
+        task = store.get_task_by_day(args.day)
+        if task is None:
+            _out(f"{args.day} 没有任务")
+            return 1
+        delivery = store.delivery_for_task(task.id)
+        if delivery is None:
+            _out(f"{args.day} 没有投递记录")
+            return 1
+    except (OSError, ValueError) as e:
+        log.error("查询投递状态失败：%s", e)  # noqa: TRY400 - 输入错误只需可读提示
+        return 1
+    _out(f"{args.day} 投递状态：{delivery.status}")
+    if delivery.upload_attempt_id:
+        _out(f"待核对封面上传尝试 ID：{delivery.upload_attempt_id}")
+    if delivery.draft_attempt_id:
+        _out(f"待核对草稿提交尝试 ID：{delivery.draft_attempt_id}")
     return 0
 
 
@@ -632,6 +711,9 @@ def main(argv: list[str] | None = None) -> int:
     retry = sub.add_parser("draft-retry", help="重试存入已批准的稿件")
     retry.add_argument("day", help="稿件日期，YYYY-MM-DD")
     retry.set_defaults(func=cmd_draft_retry)
+    status = sub.add_parser("delivery-status", help="查询某日投递状态与待对账尝试 ID")
+    status.add_argument("day", help="稿件日期，YYYY-MM-DD")
+    status.set_defaults(func=cmd_delivery_status)
     for name, func in (
         ("upload-resolve", cmd_upload_resolve),
         ("draft-resolve", cmd_draft_resolve),

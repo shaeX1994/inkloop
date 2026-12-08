@@ -71,7 +71,14 @@ def _failure_result(
         if status == "needs_reconciliation"
         else ""
     )
-    return DailyResult(status, f"存草稿失败：{message}{attempt}。文章与封面在 {out_dir}", out_dir)
+    return DailyResult(
+        status,
+        f"存草稿失败：{message}{attempt}。文章与封面在 {out_dir}",
+        out_dir,
+        delivery_id=delivery_id if status == "needs_reconciliation" else None,
+        delivery_stage=stage or None,
+        attempt_id=pending_id,
+    )
 
 
 def _cover_file_key(delivery_id: str) -> str:
@@ -209,11 +216,17 @@ def publish_delivery(
         cover, local_error = None, f"本地产物准备失败：{type(e).__name__}"
     if local_error is None and publisher is None:
         local_error = "未配置公众号密钥，文章和封面已存在本地"
+    account_mismatch = publisher is not None and publisher.account_id != delivery.account_id
+    if account_mismatch:
+        # 账号变化不得把旧批准稿发到新账号：须对新账号重新人工批准
+        local_error = "目标公众号账号与批准绑定不一致，须重新人工批准"
+    # 待对账恢复不依赖本地产物：落盘失败仍走远端对账/诊断；
+    # 账号不一致与缺密钥任何状态都拒绝；需要本地准备的状态失败安全返回
     recovery_states = ("upload_pending", "draft_pending")
-    if (local_error is not None or publisher is None) and delivery.status not in recovery_states:
+    if publisher is None or account_mismatch:
         return DailyResult("failed", local_error or "本地准备失败", out_dir)
-    if publisher is None:
-        return DailyResult("failed", local_error or "本地准备失败", out_dir)
+    if local_error is not None and delivery.status not in recovery_states:
+        return DailyResult("failed", local_error, out_dir)
     return _send_and_classify(
         store,
         locked,
@@ -268,18 +281,104 @@ def _retry_one(
         return DailyResult("failed", "重试草稿失败")
 
 
+def _restore_canonical(out_dir: Path, article: Article) -> bool:
+    """补建投递前恢复 canonical 导出；人工改稿保留原文件并报告冲突。
+
+    与批准稿一致时直接返回，不重写（避免比较与写入之间编辑器保存被覆盖）；
+    文件不存在时用独占创建（不覆盖已有目标）；创建撞上已出现的目标则重新
+    比较，不一致返回 False。服务锁约束不了编辑器，通过/不覆盖由结构保证。
+    """
+    text = article.to_text()
+    article_file = out_dir / "article.md"
+    if article_file.exists():
+        return article_file.read_text(encoding="utf-8") == text
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with article_file.open("x", encoding="utf-8") as f:
+            f.write(text)
+    except FileExistsError:
+        # 比较后编辑器刚保存：重新比较，绝不覆盖
+        return article_file.read_text(encoding="utf-8") == text
+    return True
+
+
+def backfill_approved_delivery(store: SqliteState, review_id: str) -> Delivery:
+    """幂等补建一条已批准缺投递的记录；自动与手动入口共用同一守卫。
+
+    补建前恢复 canonical 导出：文件缺失独占创建，与批准稿一致不重写，
+    人工改稿保留原文件并抛 ValueError（不创建投递）。记录不完整同样拒绝。
+    """
+    review = store.get_review(review_id)
+    version = store.get_version(review.version_id) if review else None
+    task = store.get_task(version.task_id) if version else None
+    if review is None or version is None or task is None:
+        raise ValueError("补建投递失败：批准、稿件或任务记录不完整")
+    latest = store.approved_review_for_task(task.id)
+    if latest is not None and latest.id != review.id:
+        # 修订稿已替代该批准：历史保留但不得补建旧投递，避免旧稿重回发送队列
+        raise ValueError("补建投递失败：该批准已被修订稿替代，请用最新批准补建")
+    out_dir = store.path.parent / "out" / task.day
+    if not _restore_canonical(out_dir, version.article):
+        raise ValueError(
+            f"补建投递冲突：{task.day} 的 article.md 与批准稿不一致，"
+            "已保留人工修改，请重新走审稿批准流程"
+        )
+    # 先恢复 canonical 再建投递：只要投递存在，本地文件就与批准版本一致
+    return store.prepare_delivery(uuid4().hex, review.id, review.account_id)
+
+
+def _delivery_out_dir(store: SqliteState, delivery: Delivery) -> Path | None:
+    """投递关联任务的目录：告警按稿件区分。"""
+    review = store.get_review(delivery.review_id)
+    version = store.get_version(review.version_id) if review else None
+    task = store.get_task(version.task_id) if version else None
+    return store.path.parent / "out" / task.day if task else None
+
+
+def _backfill_out_dir(store: SqliteState, review_id: str) -> Path | None:
+    """补建失败结果的任务目录：告警按稿件区分，不同日期不合并。"""
+    review = store.get_review(review_id)
+    version = store.get_version(review.version_id) if review else None
+    task = store.get_task(version.task_id) if version else None
+    return store.path.parent / "out" / task.day if task else None
+
+
+def _backfill_one(store: SqliteState, review_id: str) -> DailyResult | None:
+    """自动补建的逐篇包装：失败转为结果（保留任务身份），不抛出。"""
+    try:
+        backfill_approved_delivery(store, review_id)
+    except ValueError as e:
+        return DailyResult("failed", str(e), _backfill_out_dir(store, review_id))
+    return None
+
+
 def retry_approved_deliveries(
     workspace: Path, publisher: Publisher | None, *, author: str = ""
 ) -> list[DailyResult]:
     """按任务日期先后重试可自动重试的投递；单篇失败不阻断其他稿件。
 
+    先幂等补建「已批准但缺投递」的记录（record_review 提交后、prepare_delivery 前
+    崩溃的情形），按原批准账号补建，不重复批准；补建前恢复 canonical 导出，
+    人工改稿保留原文件并报告冲突。逐篇隔离失败（含写锁超时），不中止本次运行。
     待对账的投递不自动重发，但逐篇报告（附投递 ID、阶段与尝试 ID）：尝试
     持久化后中断的批准不会在后续批量运行中被静默搁置。本轮重试已返回结果
     的投递不重复报告。
     """
     store = SqliteState(workspace)
+    backfill_failures: list[DailyResult] = []
+    for review in store.approved_reviews_without_delivery():
+        try:
+            failure = _backfill_one(store, review.id)
+        except Exception as e:  # noqa: BLE001 - 逐篇隔离，返回安全失败结果供 CLI 告警
+            log.warning("补建投递失败")
+            log.debug("失败类型：%s", type(e).__name__)
+            failure = DailyResult("failed", "补建投递失败", _backfill_out_dir(store, review.id))
+        if failure is not None:
+            backfill_failures.append(failure)
     retryable = store.retryable_deliveries()
-    results = [_retry_one(workspace, delivery.id, publisher, author) for delivery in retryable]
+    results = backfill_failures + [
+        _retry_one(workspace, delivery.id, publisher, author) for delivery in retryable
+    ]
     processed = {delivery.id for delivery in retryable}
     for delivery in store.pending_deliveries():
         if delivery.id in processed:
@@ -293,6 +392,10 @@ def retry_approved_deliveries(
                 "needs_reconciliation",
                 f"投递 {delivery.id} 的{stage}结果待人工核对"
                 f"（尝试 ID：{attempt}）；核对前不自动重发",
+                _delivery_out_dir(store, delivery),
+                delivery_id=delivery.id,
+                delivery_stage=stage,
+                attempt_id=attempt,
             )
         )
     return results

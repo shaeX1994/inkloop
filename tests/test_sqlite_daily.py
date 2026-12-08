@@ -88,6 +88,67 @@ def test_daily_claims_writes_and_saves_for_review(tmp_path: Path) -> None:
     assert writer.calls == 0
 
 
+def test_rerun_reuses_saved_first_version_after_crash(tmp_path: Path) -> None:
+    """save_version 已提交但状态未流转时，重跑复用首版而不是再分配版本 1。"""
+    import sqlite3
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    first = _run(tmp_path / "workspace")
+    assert first.status == "awaiting_review"
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    version = store.latest_version(task.id)
+    assert version is not None
+    # 模拟崩溃回退：任务回到 writing，但首版已保存
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE tasks SET status = 'writing', revision = 0 WHERE id = ?", (task.id,))
+        conn.execute("UPDATE topics SET status = 'writing', revision = 1 WHERE id = 't1'")
+    writer = FakeWriter()
+    again = _run(tmp_path / "workspace", writer=writer)
+    assert again.status == "awaiting_review"
+    assert writer.calls == 0  # 检查点已完成，不重新生成
+    after = store.get_task_by_day("2026-12-02")
+    assert after is not None
+    assert after.status == "awaiting_review"
+    reused = store.latest_version(after.id)
+    assert reused is not None
+    assert reused.id == version.id
+
+
+def test_rerun_does_not_overwrite_human_edited_article(tmp_path: Path) -> None:
+    """自动稿未达标后人工修订了 article.md，重跑不得覆盖。"""
+
+    class MustFixThenFailJudge(FakeJudge):
+        """首轮评审成功但带 must_fix（未达标、不终止），次轮起异常 → 未定稿且 rounds>0。"""
+
+        def __init__(self) -> None:
+            super().__init__([5])
+
+        def judge(self, system: str, user: str) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls > 1:
+                raise LLMError("评审服务不可用")
+            fb = _fb(5)
+            fb["must_fix"] = ["必须改开头"]
+            return fb
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    failed = _run(tmp_path / "workspace", judge=MustFixThenFailJudge())
+    assert failed.status == "failed"
+    article_file = tmp_path / "workspace" / "out" / "2026-12-02" / "article.md"
+    assert article_file.is_file()
+    article_file.write_text("【标题】人工修订稿\n【正文】\n人工内容", encoding="utf-8")
+    # 恢复时已有 best，首次评审即失败 → 仍未定稿；article.md 已存在不得被覆盖
+    again = _run(tmp_path / "workspace", judge=FakeJudge([5], fail_first=1))
+    assert again.status == "failed"
+    assert article_file.read_text(encoding="utf-8") == "【标题】人工修订稿\n【正文】\n人工内容"
+    task = store.get_task_by_day("2026-12-02")
+    assert task is not None
+    assert task.status == "writing"
+
+
 def test_no_topic_and_backlog(tmp_path: Path) -> None:
     store = _store(tmp_path)
     assert _run(tmp_path / "workspace").status == "no_topic"
@@ -165,32 +226,6 @@ def test_busy_lock_returns_busy(tmp_path: Path) -> None:
     assert result.status == "busy"
 
 
-def test_rerun_reuses_saved_first_version_after_crash(tmp_path: Path) -> None:
-    """save_version 已提交但状态未流转时，重跑复用首版而不是再分配版本 1。"""
-    import sqlite3
-
-    store = _store(tmp_path)
-    store.create_topic("t1", "选题")
-    first = _run(tmp_path / "workspace")
-    assert first.status == "awaiting_review"
-    task = store.get_task_by_day("2026-12-02")
-    assert task is not None
-    version = store.latest_version(task.id)
-    assert version is not None
-    with sqlite3.connect(store.path) as conn:
-        conn.execute("UPDATE tasks SET status = 'writing', revision = 0 WHERE id = ?", (task.id,))
-        conn.execute("UPDATE topics SET status = 'writing', revision = 1 WHERE id = 't1'")
-    writer = FakeWriter()
-    again = _run(tmp_path / "workspace", writer=writer)
-    assert again.status == "awaiting_review"
-    assert writer.calls == 0
-    after = store.get_task_by_day("2026-12-02")
-    assert after is not None
-    reused = store.latest_version(after.id)
-    assert reused is not None
-    assert reused.id == version.id
-
-
 def test_revising_task_not_rewritten_by_daily(tmp_path: Path) -> None:
     store = _store(tmp_path)
     store.create_topic("t1", "选题")
@@ -220,6 +255,8 @@ def test_rerun_updates_unedited_auto_article_to_better_draft(tmp_path: Path) -> 
             return raw_a if self.calls == 1 else raw_b
 
     class LowThenFailJudge(FakeJudge):
+        """A 评审低分带 must_fix（不终止）→ 改写 B → B 评审异常，保留 best=A。"""
+
         def __init__(self) -> None:
             super().__init__([3])
             self.round = 0
@@ -239,6 +276,7 @@ def test_rerun_updates_unedited_auto_article_to_better_draft(tmp_path: Path) -> 
     assert first.status == "failed"
     article_file = tmp_path / "workspace" / "out" / "2026-12-02" / "article.md"
     assert "A稿标题" in article_file.read_text(encoding="utf-8")
+    # 重跑：检查点已有 B 候选，评审成功 → 文件未被人工修改，更新到 B
     again = _run(tmp_path / "workspace", writer=writer, judge=FakeJudge([5]))
     assert again.status == "awaiting_review"
     assert "B稿标题" in article_file.read_text(encoding="utf-8")
@@ -252,13 +290,15 @@ def test_rerun_updates_unedited_auto_article_to_better_draft(tmp_path: Path) -> 
 def test_daily_resumes_imported_legacy_checkpoint(tmp_path: Path) -> None:
     """迁移导入的旧写作进度被接续，不重新生成初稿。"""
     import json
-    import sqlite3
 
     store = _store(tmp_path)
     store.create_topic("t1", "选题")
     task = store.claim_next("2026-12-02")
     assert task is not None
+    # 模拟迁移导入的旧检查点：已有候选稿，处于评审阶段
     legacy = {"candidate": parse_article(RAW).to_dict(), "round": 0, "phase": "judge"}
+    import sqlite3
+
     with sqlite3.connect(store.path) as conn:
         conn.execute(
             "INSERT INTO legacy_checkpoints(day, state_json) VALUES (?, ?)",
