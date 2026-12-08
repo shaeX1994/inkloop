@@ -12,7 +12,6 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
-from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from PIL import ImageFont
@@ -37,6 +36,7 @@ from inkloop.core.sqlite_daily import run_daily_sqlite
 from inkloop.core.sqlite_import import import_legacy_workspace, rebuild_legacy_import
 from inkloop.core.sqlite_migration import create_legacy_backup
 from inkloop.core.sqlite_publish import (
+    backfill_approved_delivery,
     publish_delivery,
     resolve_delivery_draft,
     resolve_delivery_upload,
@@ -397,11 +397,12 @@ def _delivery_for_day(day: str) -> str:
         raise ValueError("该日期没有任务")
     delivery = store.delivery_for_task(task.id)
     if delivery is None:
-        # 已批准但缺投递（崩溃恢复）：按原批准账号幂等补建
+        # 已批准但缺投递（崩溃恢复）：按原批准账号幂等补建；
+        # 与自动入口同一守卫——先恢复 canonical，人工改稿冲突时不建投递
         approved = store.approved_review_for_task(task.id)
         if approved is None:
             raise ValueError("该日期没有已批准的投递")
-        delivery = store.prepare_delivery(uuid4().hex, approved.id, approved.account_id)
+        delivery = backfill_approved_delivery(store, approved.id)
     return delivery.id
 
 

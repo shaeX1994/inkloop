@@ -159,3 +159,48 @@ def test_delivery_status_reports_attempt_id_from_sqlite(
 
 def test_delivery_status_no_task(workspace_dir: Path) -> None:
     assert cli.main(["delivery-status", "2026-12-03"]) == 1
+
+
+def _approved_without_delivery(workspace: Path) -> Any:
+    from inkloop.core.article import Article
+    from inkloop.core.sqlite_state import SqliteState
+
+    store = SqliteState(workspace)
+    store.initialize()
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-03")
+    assert task is not None
+    store.save_version("v1", task.id, 1, Article("标题", "封面", "摘要", "正文"))
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+    store.record_review("r1", "v1", "approved", "wx1")
+    return store
+
+
+def test_manual_backfill_restores_canonical_article(workspace_dir: Path) -> None:
+    """手动补建与自动入口同一守卫：文件缺失时恢复 canonical 再建投递。"""
+    store = _approved_without_delivery(workspace_dir)
+    delivery_id = cli._delivery_for_day("2026-12-03")
+    version = store.get_version("v1")
+    assert version is not None
+    article_file = workspace_dir / "out" / "2026-12-03" / "article.md"
+    assert article_file.read_text(encoding="utf-8") == version.article.to_text()
+    task = store.get_task_by_day("2026-12-03")
+    assert task is not None
+    assert store.delivery_for_task(task.id) is not None
+    # 幂等：再取返回同一投递
+    assert cli._delivery_for_day("2026-12-03") == delivery_id
+
+
+def test_manual_backfill_keeps_human_edit_and_refuses(workspace_dir: Path) -> None:
+    """人工改稿与批准稿不一致：手动补建保留文件、不建投递、明确报错。"""
+    store = _approved_without_delivery(workspace_dir)
+    out_dir = workspace_dir / "out" / "2026-12-03"
+    out_dir.mkdir(parents=True)
+    article_file = out_dir / "article.md"
+    article_file.write_text("人工修改过的内容", encoding="utf-8")
+    with pytest.raises(ValueError, match="冲突"):
+        cli._delivery_for_day("2026-12-03")
+    assert article_file.read_text(encoding="utf-8") == "人工修改过的内容"
+    task = store.get_task_by_day("2026-12-03")
+    assert task is not None
+    assert store.delivery_for_task(task.id) is None

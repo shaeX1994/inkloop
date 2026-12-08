@@ -260,23 +260,33 @@ def _restore_canonical(out_dir: Path, article: Article) -> bool:
     return True
 
 
-def _backfill_one(store: SqliteState, review_id: str) -> DailyResult | None:
-    """幂等补建一条已批准缺投递的记录；成功返回 None，失败返回逐篇结果。"""
+def backfill_approved_delivery(store: SqliteState, review_id: str) -> Delivery:
+    """幂等补建一条已批准缺投递的记录；自动与手动入口共用同一守卫。
+
+    补建前恢复 canonical 导出：文件缺失独占创建，与批准稿一致不重写，
+    人工改稿保留原文件并抛 ValueError（不创建投递）。记录不完整同样拒绝。
+    """
     review = store.get_review(review_id)
     version = store.get_version(review.version_id) if review else None
     task = store.get_task(version.task_id) if version else None
     if review is None or version is None or task is None:
-        return DailyResult("failed", "补建投递失败：批准、稿件或任务记录不完整")
+        raise ValueError("补建投递失败：批准、稿件或任务记录不完整")
     out_dir = store.path.parent / "out" / task.day
     if not _restore_canonical(out_dir, version.article):
-        return DailyResult(
-            "failed",
+        raise ValueError(
             f"补建投递冲突：{task.day} 的 article.md 与批准稿不一致，"
-            "已保留人工修改，请重新走审稿批准流程",
-            out_dir,
+            "已保留人工修改，请重新走审稿批准流程"
         )
     # 先恢复 canonical 再建投递：只要投递存在，本地文件就与批准版本一致
-    store.prepare_delivery(uuid4().hex, review.id, review.account_id)
+    return store.prepare_delivery(uuid4().hex, review.id, review.account_id)
+
+
+def _backfill_one(store: SqliteState, review_id: str) -> DailyResult | None:
+    """自动补建的逐篇包装：失败转为结果，不抛出。"""
+    try:
+        backfill_approved_delivery(store, review_id)
+    except ValueError as e:
+        return DailyResult("failed", str(e))
     return None
 
 
