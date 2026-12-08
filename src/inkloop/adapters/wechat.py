@@ -113,8 +113,19 @@ class WeChatClient:
             raise WeChatError(-1, "响应缺少 total_count", "draft/count")
         return total
 
-    def find_draft(self, title: str, thumb_media_id: str) -> str | None:
-        """查遍全部草稿，按标题及本次封面素材对账；歧义时停止自动提交。"""
+    def find_draft(
+        self,
+        title: str,
+        thumb_media_id: str,
+        *,
+        content: str | None = None,
+        digest: str | None = None,
+    ) -> str | None:
+        """查遍全部草稿，按标题及本次封面素材对账；歧义时停止自动提交。
+
+        提供 content/digest 时还须正文与摘要一致：同标题同封面的旧草稿
+        （如上次成功提交后本地丢失响应、重试前又有旧稿）不能误认为本次结果。
+        """
         offset = 0
         matches: list[str] = []
         while True:
@@ -137,14 +148,16 @@ class WeChatClient:
             for item in items:
                 if not isinstance(item, dict):
                     raise WeChatError(-1, "草稿条目格式错误", "draft/batchget")
-                content = item.get("content")
-                news = content.get("news_item") if isinstance(content, dict) else None
+                item_content = item.get("content")
+                news = item_content.get("news_item") if isinstance(item_content, dict) else None
                 if not isinstance(news, list):
                     raise WeChatError(-1, "草稿内容缺失，无法安全对账", "draft/batchget")
                 if any(
                     isinstance(article, dict)
                     and article.get("title") == title
                     and article.get("thumb_media_id") == thumb_media_id
+                    and (content is None or article.get("content") == content)
+                    and (digest is None or article.get("digest") == digest)
                     for article in news
                 ):
                     media_id = item.get("media_id")

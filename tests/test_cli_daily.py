@@ -518,18 +518,47 @@ def test_draft_count_uses_get_and_requires_total(monkeypatch: pytest.MonkeyPatch
 
 def test_find_draft_matches_title(monkeypatch: pytest.MonkeyPatch) -> None:
     items = {
-        "total_count": 2,
+        "total_count": 3,
         "item": [
             {"media_id": "m1", "content": {"news_item": [{"title": "别的"}]}},
             {
                 "media_id": "m2",
-                "content": {"news_item": [{"title": "芒市", "thumb_media_id": "thumb-2"}]},
+                "content": {
+                    "news_item": [
+                        {
+                            "title": "芒市",
+                            "thumb_media_id": "thumb-2",
+                            "content": "<p>批准稿正文</p>",
+                            "digest": "批准稿摘要",
+                        }
+                    ]
+                },
+            },
+            {
+                # 同标题同封面但正文不同的旧草稿：提供 content 时不能误认
+                "media_id": "m3",
+                "content": {
+                    "news_item": [
+                        {
+                            "title": "芒市",
+                            "thumb_media_id": "thumb-2",
+                            "content": "<p>旧稿正文</p>",
+                            "digest": "批准稿摘要",
+                        }
+                    ]
+                },
             },
         ],
     }
     c, _ = _client(monkeypatch, {"draft/batchget": items})
-    assert c.find_draft("芒市", "thumb-2") == "m2"
+    # 不提供内容核对：同标题同封面两篇，歧义拒绝
+    with pytest.raises(wechat.WeChatError, match="人工确认"):
+        c.find_draft("芒市", "thumb-2")
     assert c.find_draft("芒市", "别的封面") is None
+    # 提供正文与摘要：唯一确认本次批准稿
+    assert c.find_draft("芒市", "thumb-2", content="<p>批准稿正文</p>", digest="批准稿摘要") == "m2"
+    assert c.find_draft("芒市", "thumb-2", content="<p>不存在</p>", digest="批准稿摘要") is None
+    assert c.find_draft("芒市", "thumb-2", content="<p>批准稿正文</p>", digest="别的摘要") is None
 
 
 # ---------------------------------------------------------------- preflight

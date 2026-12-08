@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from inkloop.core.article import Article
+from inkloop.core.article import Article, render_html
 from inkloop.core.daily import Busy, publish_approved, workspace_lock
 from inkloop.core.sqlite_delivery import LockedDelivery
 from inkloop.core.sqlite_state import SqliteState
@@ -57,7 +57,14 @@ class _Publisher:
         self.last_article = article
         return "draft"
 
-    def find_draft(self, title: str, thumb_media_id: str) -> str | None:
+    def find_draft(
+        self,
+        title: str,
+        thumb_media_id: str,
+        *,
+        content: str | None = None,
+        digest: str | None = None,
+    ) -> str | None:
         return None
 
 
@@ -290,6 +297,63 @@ def test_missing_delivery_never_touches_publisher(tmp_path: Path) -> None:
     assert locked.upload_cover("missing", 0, "up-x", tmp_path / "cover.jpg", publisher) is None
     assert locked.submit_draft("missing", 0, "draft-x", "作者", publisher) is None
     assert (publisher.upload_calls, publisher.draft_calls) == (0, 0)
+
+
+def test_find_and_reconcile_draft_only_records_unique_match(tmp_path: Path) -> None:
+    locked, store, delivery_id = _approved(tmp_path)
+    publisher = _Publisher()
+    uploaded = locked.upload_cover(delivery_id, 0, "upload-a", tmp_path / "cover.jpg", publisher)
+    assert uploaded is not None
+
+    class UncertainPublisher(_Publisher):
+        def add_draft(self, article: dict[str, Any]) -> str:
+            self.draft_calls += 1
+            raise TimeoutError("unknown result")
+
+    with pytest.raises(TimeoutError):
+        locked.submit_draft(delivery_id, uploaded.revision, "draft-a", "作者", UncertainPublisher())
+
+    class Searching(_Publisher):
+        def __init__(self, found: str | None) -> None:
+            super().__init__()
+            self.found = found
+            self.searches = 0
+
+        def find_draft(
+            self,
+            title: str,
+            thumb_media_id: str,
+            *,
+            content: str | None = None,
+            digest: str | None = None,
+        ) -> str | None:
+            self.searches += 1
+            assert title == "标题"
+            assert thumb_media_id == "thumb"
+            # 对账必须携带批准稿正文与摘要，确认远端草稿身份
+            version = store.latest_version(store.get_task_by_day("2026-12-05").id)  # type: ignore[union-attr]
+            assert version is not None
+            assert content == render_html(version.article)
+            assert digest == version.article.digest
+            return self.found
+
+    miss = Searching(None)
+    assert locked.find_and_reconcile_draft(delivery_id, "标题", miss) is None
+    assert miss.searches == 1
+    pending = store.get_delivery(delivery_id)
+    assert pending is not None
+    assert pending.status == "draft_pending"
+
+    hit = Searching("draft-existing")
+    reconciled = locked.find_and_reconcile_draft(delivery_id, "标题", hit)
+    assert reconciled is not None
+    assert reconciled.status == "drafted"
+    assert reconciled.draft_media_id == "draft-existing"
+    # 已完成后再次对账不触达远端
+    again = Searching("other")
+    assert locked.find_and_reconcile_draft(delivery_id, "标题", again) is None
+    assert again.searches == 0
+    assert locked.find_and_reconcile_draft("missing", "标题", hit) is None
 
 
 def test_stale_revision_never_starts_attempt(tmp_path: Path) -> None:

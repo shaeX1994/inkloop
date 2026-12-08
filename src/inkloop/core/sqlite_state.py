@@ -9,10 +9,10 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 
-from inkloop.core.article import Article, checked_article
+from inkloop.core.article import Article, Checkpoint, checked_article
 
 TaskStatus = Literal["writing", "awaiting_review", "revising", "approved", "drafted", "discarded"]
 Status = Literal["pending"] | TaskStatus
@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS topics (
     status TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'writing', 'awaiting_review', 'revising',
                           'approved', 'drafted', 'discarded')),
-    revision INTEGER NOT NULL DEFAULT 0
+    revision INTEGER NOT NULL DEFAULT 0,
+    created_seq INTEGER
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT NOT NULL PRIMARY KEY,
@@ -93,6 +94,10 @@ CREATE TABLE IF NOT EXISTS legacy_drafts (
     draft_media_id TEXT NOT NULL,
     thumb_media_id TEXT
 );
+CREATE TABLE IF NOT EXISTS writing_checkpoints (
+    task_id TEXT NOT NULL PRIMARY KEY REFERENCES tasks(id),
+    state_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS legacy_rows (
     kind TEXT NOT NULL CHECK (kind IN ('topic', 'task', 'version')),
     row_id TEXT NOT NULL,
@@ -105,6 +110,8 @@ CREATE TABLE IF NOT EXISTS legacy_baseline (
     revision INTEGER NOT NULL,
     PRIMARY KEY (kind, row_id)
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_status_day ON tasks(status, day);
+CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status);
 """
 
 
@@ -191,6 +198,24 @@ class SqliteState:
             self.path.chmod(0o600)
         with closing(self._connect()) as conn:
             conn.executescript(_SCHEMA)
+            # 增列与回填在同一事务内：中途退出不会留下"有列无序号"的半升级状态
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(topics)")}
+            if "created_seq" not in columns:
+                conn.execute("ALTER TABLE topics ADD COLUMN created_seq INTEGER")
+            # 旧库升级或旧版导入遗留的 NULL 序号：按当前 rowid 顺序一次性固定，
+            # 此后 VACUUM/重建不再改变领取顺序
+            conn.execute(
+                "UPDATE topics SET created_seq = "
+                "(SELECT COALESCE(MAX(created_seq), 0) FROM topics WHERE created_seq IS NOT NULL) "
+                "+ (SELECT COUNT(*) FROM topics t2 WHERE t2.rowid <= topics.rowid) "
+                "WHERE created_seq IS NULL"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_topics_status_priority "
+                "ON topics(status, priority DESC, created_seq ASC)"
+            )
+            conn.execute("COMMIT")
 
     def create_topic(
         self, topic_id: str, title: str, *, priority: int = 0, source: str | None = None
@@ -201,8 +226,10 @@ class SqliteState:
         topic = Topic(topic_id, title.strip(), priority, source, "pending", 0)
         with closing(self._connect()) as conn:
             conn.execute(
-                "INSERT INTO topics(id, title, priority, source, status) "
-                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO topics(id, title, priority, source, status, created_seq) "
+                "VALUES (?, ?, ?, ?, ?, "
+                "(SELECT COALESCE(MAX(created_seq), 0) + 1 FROM topics)) "
+                "ON CONFLICT(id) DO NOTHING",
                 (topic.id, topic.title, topic.priority, topic.source, topic.status),
             )
             row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
@@ -612,7 +639,7 @@ class SqliteState:
                 return _task(existing)
             topic = conn.execute(
                 "SELECT id FROM topics WHERE status = 'pending' "
-                "ORDER BY priority DESC, rowid LIMIT 1"
+                "ORDER BY priority DESC, created_seq ASC LIMIT 1"
             ).fetchone()
             if topic is None:
                 return None
@@ -678,6 +705,132 @@ class SqliteState:
             if updated.rowcount != 1:
                 raise RuntimeError("任务状态更新冲突")
             return Task(current.id, current.day, current.topic_id, status, expected_revision + 1)
+
+    def get_task_by_day(self, day: str) -> Task | None:
+        """按日期取每日任务；同一天最多一个任务。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE day = ?", (day,)).fetchone()
+        return _task(row) if row else None
+
+    def get_writing_checkpoint(self, task_id: str) -> Checkpoint:
+        """运行期写作检查点；与迁移导入的 legacy_checkpoints 分开存放。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT state_json FROM writing_checkpoints WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        data = json.loads(row["state_json"]) if row else {}
+        if not isinstance(data, dict):
+            raise ValueError("写作检查点必须是 JSON 对象")  # noqa: TRY004 - 无效数据统一报告
+        return cast(Checkpoint, data)
+
+    def save_writing_checkpoint(self, task_id: str, update: Checkpoint) -> None:
+        """合并保存写作进度；每一步生成/评审都落库，崩溃重跑只补未完成步骤。"""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT state_json FROM writing_checkpoints WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            data = json.loads(row["state_json"]) if row else {}
+            if not isinstance(data, dict):
+                raise ValueError("写作检查点必须是 JSON 对象")  # noqa: TRY004 - 无效数据统一报告
+            data.update(update)
+            conn.execute(
+                "INSERT INTO writing_checkpoints(task_id, state_json) VALUES (?, ?) "
+                "ON CONFLICT(task_id) DO UPDATE SET state_json = excluded.state_json",
+                (task_id, json.dumps(data, ensure_ascii=False, sort_keys=True)),
+            )
+
+    def legacy_checkpoint_for_day(self, day: str) -> Checkpoint:
+        """迁移导入的旧写作检查点；运行入口首次恢复时接续，避免重新生成初稿。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT state_json FROM legacy_checkpoints WHERE day = ?", (day,)
+            ).fetchone()
+        data = json.loads(row["state_json"]) if row else {}
+        if not isinstance(data, dict):
+            raise ValueError("旧检查点必须是 JSON 对象")  # noqa: TRY004 - 无效数据统一报告
+        return cast(Checkpoint, data)
+
+    def pending_review_count(self) -> int:
+        """待人工审稿的任务数；用于积压上限判断。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('awaiting_review', 'revising')"
+            ).fetchone()
+        return int(row["n"])
+
+    def next_pending_topic(self) -> Topic | None:
+        """下一篇待写选题：优先级高者先，同级按创建顺序。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM topics WHERE status = 'pending' "
+                "ORDER BY priority DESC, created_seq ASC LIMIT 1"
+            ).fetchone()
+        return _topic(row) if row else None
+
+    def unfinished_tasks(self) -> list[Task]:
+        """跨日恢复：写作、修改或待审中的任务，按日期先后。
+
+        待审任务纳入是为了补齐可能中断的本地导出（只对账文件，不重新写作）。
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('writing', 'revising', 'awaiting_review') "
+                "ORDER BY day ASC"
+            ).fetchall()
+        return [_task(row) for row in rows]
+
+    def latest_version(self, task_id: str) -> ArticleVersion | None:
+        """任务最新稿件版本；审稿与改稿都针对最新版。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM article_versions WHERE task_id = ? ORDER BY number DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return _version(row) if row else None
+
+    def delivery_for_task(self, task_id: str) -> Delivery | None:
+        """经审稿记录关联任务的投递；无批准或无投递时返回 None。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT d.* FROM deliveries d "
+                "JOIN reviews r ON r.id = d.review_id "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "WHERE v.task_id = ?",
+                (task_id,),
+            ).fetchone()
+        return _delivery(row) if row else None
+
+    def retryable_deliveries(self) -> list[Delivery]:
+        """已批准且可自动重试的投递（ready/uploaded）；待对账的不自动重发。
+
+        按任务日期先后排序，与旧流程按日重试一致，先处理最旧的稿件。
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT d.* FROM deliveries d "
+                "JOIN reviews r ON r.id = d.review_id "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "JOIN tasks t ON t.id = v.task_id "
+                "WHERE d.status IN ('ready', 'uploaded') ORDER BY t.day ASC, d.id ASC"
+            ).fetchall()
+        return [_delivery(row) for row in rows]
+
+    def pending_deliveries(self) -> list[Delivery]:
+        """待对账的投递（upload_pending/draft_pending）；不自动重发。
+
+        批量运行单独报告这些记录（附尝试 ID），中断的批准不会被静默搁置。
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT d.* FROM deliveries d "
+                "JOIN reviews r ON r.id = d.review_id "
+                "JOIN article_versions v ON v.id = r.version_id "
+                "JOIN tasks t ON t.id = v.task_id "
+                "WHERE d.status IN ('upload_pending', 'draft_pending') "
+                "ORDER BY t.day ASC, d.id ASC"
+            ).fetchall()
+        return [_delivery(row) for row in rows]
 
 
 def _topic(row: sqlite3.Row) -> Topic:
