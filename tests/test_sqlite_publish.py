@@ -673,8 +673,9 @@ def test_atomic_write_failure_leaves_no_temp_files(tmp_path: Path) -> None:
 
     target = tmp_path / "article.html"
     target.mkdir()  # 同名目录占用：replace 必然失败
+    # Windows 对目录目标报 PermissionError，Linux 报 IsADirectoryError
     for _ in range(3):
-        with pytest.raises(PermissionError):
+        with pytest.raises((PermissionError, IsADirectoryError)):
             _atomic_write(target, "<p>正文</p>")
     assert list(tmp_path.glob("article.html.*.tmp")) == []
 
