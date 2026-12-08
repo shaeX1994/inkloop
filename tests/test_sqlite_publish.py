@@ -247,6 +247,50 @@ def test_draft_pending_auto_reconciliation(tmp_path: Path, monkeypatch: pytest.M
     assert still.status == "draft_pending"
 
 
+def test_pending_recovery_independent_of_local_html_failure(tmp_path: Path) -> None:
+    """article.html 被目录占用无法落盘：待对账恢复仍走远端查找与尝试诊断。"""
+    store, delivery_id = _approved(tmp_path)
+    uploaded = store.begin_upload(delivery_id, 0, "up-a")
+    assert uploaded is not None
+    done_upload = store.resolve_upload(delivery_id, "up-a", "thumb")
+    assert store.begin_draft(delivery_id, done_upload.revision, "dr-a") is not None
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    (out_dir / "article.html").mkdir(parents=True)  # 占位目录使原子替换失败
+    publisher = _Publisher()
+    publisher.found = "draft-existing"
+    result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
+    assert result.status == "done"
+    assert publisher.find_calls == 1
+    assert publisher.draft_calls == 0
+    reconciled = store.get_delivery(delivery_id)
+    assert reconciled is not None
+    assert reconciled.status == "drafted"
+
+    # 查不到时仍返回带尝试 ID 的对账诊断，而不是本地落盘错误
+    store2, delivery2 = _approved(tmp_path / "second")
+    up = store2.begin_upload(delivery2, 0, "up-b")
+    assert up is not None
+    up_done = store2.resolve_upload(delivery2, "up-b", "thumb")
+    assert store2.begin_draft(delivery2, up_done.revision, "dr-b") is not None
+    out2 = tmp_path / "second" / "workspace" / "out" / "2026-12-05"
+    (out2 / "article.html").mkdir(parents=True)
+    miss = _Publisher()
+    miss.found = None
+    miss_result = publish_delivery(tmp_path / "second" / "workspace", delivery2, miss)
+    assert miss_result.status == "needs_reconciliation"
+    assert "待核对尝试 ID" in miss_result.message
+
+    # upload_pending 同样不依赖本地 HTML：返回待对账诊断，不自动重发
+    store3, delivery3 = _approved(tmp_path / "third")
+    assert store3.begin_upload(delivery3, 0, "up-c") is not None
+    out3 = tmp_path / "third" / "workspace" / "out" / "2026-12-05"
+    (out3 / "article.html").mkdir(parents=True)
+    blocked = _Publisher()
+    blocked_result = publish_delivery(tmp_path / "third" / "workspace", delivery3, blocked)
+    assert blocked_result.status == "needs_reconciliation"
+    assert blocked.upload_calls == 0
+
+
 def test_uploaded_and_pending_resume_without_local_cover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

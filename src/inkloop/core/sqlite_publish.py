@@ -166,20 +166,30 @@ def publish_delivery(
     out_dir.mkdir(parents=True, exist_ok=True)
     if delivery.status == "drafted":
         return DailyResult("done", f"已存入草稿箱：《{article.title}》", out_dir)
-    cover, local_error = _prepare_products(
-        out_dir, article, topic_title, need_cover=delivery.status == "ready"
-    )
+    try:
+        cover, local_error = _prepare_products(
+            out_dir, article, topic_title, need_cover=delivery.status == "ready"
+        )
+    except OSError as e:
+        # 本地产物落盘失败（如 article.html 被目录占用）：待对账恢复不依赖本地
+        # HTML，继续走远端对账/诊断；需要本地准备的状态仍安全失败
+        log.warning("本地产物准备失败：%s", type(e).__name__)
+        cover, local_error = None, f"本地产物准备失败：{type(e).__name__}"
     if local_error is None and publisher is None:
         local_error = "未配置公众号密钥，文章和封面已存在本地"
-    if (
-        local_error is None
-        and publisher is not None
-        and publisher.account_id != delivery.account_id
-    ):
+    account_mismatch = (
+        publisher is not None and publisher.account_id != delivery.account_id
+    )
+    if account_mismatch:
         # 账号变化不得把旧批准稿发到新账号：须对新账号重新人工批准
         local_error = "目标公众号账号与批准绑定不一致，须重新人工批准"
-    if local_error is not None or publisher is None:
+    # 待对账恢复不依赖本地产物：落盘失败仍走远端对账/诊断；
+    # 账号不一致与缺密钥任何状态都拒绝；需要本地准备的状态失败安全返回
+    recovery_states = ("upload_pending", "draft_pending")
+    if publisher is None or account_mismatch:
         return DailyResult("failed", local_error or "本地准备失败", out_dir)
+    if local_error is not None and delivery.status not in recovery_states:
+        return DailyResult("failed", local_error, out_dir)
     return _send_and_classify(
         store,
         locked,
