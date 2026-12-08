@@ -33,17 +33,21 @@ def _write_auto_article(out_dir: Path, text: str) -> None:
     .article.auto 标记记录上次自动落盘的内容：当前 article.md 不存在或与标记
     一致时视为未人工编辑，可更新为最新自动稿；不一致说明人工改过，保留。
     .article.auto.pending 先持久化本次导出意图：article.md 已写而标记未写时
-    中断，重跑凭意图完成对账，不把导出中断误判为人工修改。
+    中断，重跑凭意图完成对账，不把导出中断误判为人工修改。替换旧意图前先
+    对账：当前文件等于旧意图时先把它固化为标记，再写新意图——恢复途中再次
+    中断（意图已换、文件未写）也不会把旧自动稿误判为人工修改。
     """
     article_file = out_dir / "article.md"
     marker = out_dir / ".article.auto"
     pending = out_dir / ".article.auto.pending"
     intent = pending.read_text(encoding="utf-8") if pending.is_file() else None
     last_auto = marker.read_text(encoding="utf-8") if marker.is_file() else None
-    if article_file.exists():
-        current = article_file.read_text(encoding="utf-8")
-        if current not in (last_auto, intent):
-            return  # 人工修改过，保留；导出意图命中的中断状态除外
+    current = article_file.read_text(encoding="utf-8") if article_file.exists() else None
+    if current is not None and current not in (last_auto, intent):
+        return  # 人工修改过，保留；导出意图命中的中断状态除外
+    if current is not None and current == intent and current != last_auto:
+        # 旧意图对账：先固化上一份自动稿身份，再替换意图
+        _atomic_write(marker, current)
     _atomic_write(pending, text)
     _atomic_write(article_file, text)
     _atomic_write(marker, text)
