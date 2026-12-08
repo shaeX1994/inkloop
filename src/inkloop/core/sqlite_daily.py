@@ -165,7 +165,34 @@ def run_daily_sqlite(
             today = (now or datetime.now(ZoneInfo(timezone))).strftime("%Y-%m-%d")
             recovery_failures: list[DailyResult] = []
             for older in store.unfinished_tasks():
-                if older.day >= today or older.status != "writing":
+                if older.day >= today:
+                    continue
+                if older.status == "awaiting_review":
+                    # 跨日补齐旧待审稿未完成的导出：只对账本地文件，不重新写作、不覆盖人工修改
+                    try:
+                        _run_task(
+                            store,
+                            workspace,
+                            older,
+                            writer=writer,
+                            judge=judge,
+                            max_rounds=max_rounds,
+                            min_gain=min_gain,
+                            max_pending_review=max_pending_review,
+                        )
+                    except Exception as e:  # noqa: BLE001 - 逐篇隔离，失败不阻断今日任务
+                        log.error(  # noqa: TRY400 - 异常详情可能包含个人数据
+                            "恢复旧稿导出失败：%s（异常类型：%s）", older.day, type(e).__name__
+                        )
+                        recovery_failures.append(
+                            DailyResult(
+                                "failed",
+                                f"恢复旧稿导出失败：{type(e).__name__}",
+                                workspace / "out" / older.day,
+                            )
+                        )
+                    continue
+                if older.status != "writing":
                     continue
                 try:
                     older_result = _run_task(

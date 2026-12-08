@@ -433,6 +433,52 @@ def test_human_edit_still_protected_with_pending_marker(tmp_path: Path) -> None:
     assert (out_dir / "article.md").read_text(encoding="utf-8") == "人工第三稿"
 
 
+def test_cross_day_recovery_completes_pending_review_export(tmp_path: Path) -> None:
+    """旧日待审任务的导出中断（文件缺失/标记缺失）：隔日重跑补齐，不重新写作。"""
+    from inkloop.core.article import Article
+
+    store = _store(tmp_path)
+    store.create_topic("t-old", "旧选题")
+    store.create_topic("t-new", "新选题")
+    old = store.claim_next("2026-12-01")
+    assert old is not None
+    article_b = Article("B稿标题", "封面", "摘要", "正文")
+    store.save_version("v1", old.id, 1, article_b)
+    assert store.transition(old.id, old.revision, "awaiting_review") is not None
+    # 模拟导出中断：数据库已保存版本，但 article.md 与标记都缺失
+    writer = FakeWriter()
+    result = _run(tmp_path / "workspace", writer=writer)
+    assert result.status == "awaiting_review"  # 今日新选题正常写作
+    assert result.recovery_failures == []
+    old_file = tmp_path / "workspace" / "out" / "2026-12-01" / "article.md"
+    assert old_file.read_text(encoding="utf-8") == article_b.to_text()
+    old_task = store.get_task_by_day("2026-12-01")
+    assert old_task is not None
+    assert old_task.status == "awaiting_review"  # 状态不变，只补导出
+    # 旧待审恢复不调用模型：writer 只被今日新选题使用（初稿 1 次）
+    assert writer.calls == 1
+
+
+def test_cross_day_recovery_keeps_human_edited_pending_review(tmp_path: Path) -> None:
+    """旧日待审稿已被人工修改：隔日恢复保留人工稿，不覆盖。"""
+    from inkloop.core.article import Article
+
+    store = _store(tmp_path)
+    store.create_topic("t-old", "旧选题")
+    old = store.claim_next("2026-12-01")
+    assert old is not None
+    article_b = Article("B稿标题", "封面", "摘要", "正文")
+    store.save_version("v1", old.id, 1, article_b)
+    assert store.transition(old.id, old.revision, "awaiting_review") is not None
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-01"
+    out_dir.mkdir(parents=True)
+    (out_dir / "article.md").write_text("人工修订稿", encoding="utf-8")
+    (out_dir / ".article.auto").write_text(article_b.to_text(), encoding="utf-8")
+    result = _run(tmp_path / "workspace", now=TOMORROW)
+    assert (out_dir / "article.md").read_text(encoding="utf-8") == "人工修订稿"
+    assert result.recovery_failures == []
+
+
 def test_finished_recovery_updates_unedited_auto_article(tmp_path: Path) -> None:
     """结束态恢复（awaiting_review）也按标记更新未被人工修改的旧自动稿。"""
     store = _store(tmp_path)
