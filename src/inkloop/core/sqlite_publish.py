@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from uuid import uuid4
@@ -69,14 +70,20 @@ def _failure_result(
     return DailyResult(status, f"存草稿失败：{message}{attempt}。文章与封面在 {out_dir}", out_dir)
 
 
+def _cover_file_key(delivery_id: str) -> str:
+    """投递 ID 的稳定摘要作文件键：任意长度业务 ID 都不超出文件名上限。"""
+    return hashlib.sha256(delivery_id.encode("utf-8")).hexdigest()[:32]
+
+
 def _prepare_cover(out_dir: Path, article: Article, topic_title: str, delivery_id: str) -> Path:
     """封面短语变化或图片损坏时重建；生成失败抛 CoverError 由调用方分类。
 
-    封面按投递隔离（cover.<投递ID>.jpg）：过渡期旧流程共用 cover.jpg，
+    封面按投递隔离（cover.<ID摘要>.jpg）：过渡期旧流程共用 cover.jpg，
     各自准备不替换对方即将上传的文件。
     """
-    cover = out_dir / f"cover.{delivery_id}.jpg"
-    marker = out_dir / f"cover.{delivery_id}.phrase"
+    key = _cover_file_key(delivery_id)
+    cover = out_dir / f"cover.{key}.jpg"
+    marker = out_dir / f"cover.{key}.phrase"
     cached_phrase = marker.read_text(encoding="utf-8") if marker.is_file() else None
     if cached_phrase != article.cover_phrase or not is_valid_jpeg(cover):
         tmp = cover.with_name(f"cover.{uuid4().hex}.jpg")

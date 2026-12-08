@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -9,6 +10,7 @@ from inkloop.core.article import Article, render_html
 from inkloop.core.cover import CoverError
 from inkloop.core.daily import workspace_lock
 from inkloop.core.sqlite_publish import (
+    _cover_file_key,
     publish_delivery,
     resolve_delivery_draft,
     resolve_delivery_upload,
@@ -89,7 +91,7 @@ def test_publish_creates_cover_html_and_draft(
     assert publisher.last_article["author"] == "作者"
     out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
     assert (out_dir / "article.html").is_file()
-    assert (out_dir / f"cover.{delivery_id}.jpg").is_file()
+    assert (out_dir / f"cover.{_cover_file_key(delivery_id)}.jpg").is_file()
     done = store.get_delivery(delivery_id)
     assert done is not None
     assert done.status == "drafted"
@@ -124,11 +126,43 @@ def test_cover_regenerates_when_phrase_changes_or_file_corrupt(
     first = publish_delivery(tmp_path / "workspace", delivery_id, FailUpload())
     assert first.status == "failed"
     assert made == ["封面短语"]
-    cover = tmp_path / "workspace" / "out" / "2026-12-05" / f"cover.{delivery_id}.jpg"
+    cover = (
+        tmp_path / "workspace" / "out" / "2026-12-05" / f"cover.{_cover_file_key(delivery_id)}.jpg"
+    )
     cover.write_bytes(b"")
     second = publish_delivery(tmp_path / "workspace", delivery_id, FailUpload())
     assert second.status == "failed"
     assert made == ["封面短语", "封面短语"]
+
+
+def test_cover_file_key_bounded_for_long_delivery_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """220 字符投递 ID：封面与标记文件名固定长度，临时文件不超 255 字节上限。"""
+    long_id = "d" * 220
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    store.create_topic("topic", "选题｜副题")
+    task = store.claim_next("2026-12-05")
+    assert task is not None
+    store.save_version("version", task.id, 1, Article("标题", "封面短语", "摘要", "正文"))
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+    store.record_review("review", "version", "approved", "account")
+    store.prepare_delivery(long_id, "review", "account")
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: p.is_file())
+    result = publish_delivery(tmp_path / "workspace", long_id, _Publisher())
+    assert result.status == "done"
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    key = _cover_file_key(long_id)
+    assert len(key) == 32
+    assert (out_dir / f"cover.{key}.jpg").is_file()
+    assert (out_dir / f"cover.{key}.phrase").is_file()
+    # 临时文件名（含 UUID 后缀）也在文件系统上限内
+    assert len(f"cover.{key}.phrase.{uuid4().hex}.tmp") < 255
 
 
 def test_cover_failure_returns_failed_without_remote(
