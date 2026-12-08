@@ -393,7 +393,9 @@ def test_second_interruption_during_recovery_still_converges(
                 monkeypatch.setattr(mod, "_atomic_write", original)
             # 中断后状态：文件仍 A，意图已 B，标记应已固化为 A
             assert article_file.read_text(encoding="utf-8") == article_a.to_text()
-            assert (out / ".article.auto.pending").read_text(encoding="utf-8") == article_b.to_text()
+            assert (out / ".article.auto.pending").read_text(
+                encoding="utf-8"
+            ) == article_b.to_text()
             assert (out / ".article.auto").read_text(encoding="utf-8") == article_a.to_text()
             return
         real_write(out, text)
