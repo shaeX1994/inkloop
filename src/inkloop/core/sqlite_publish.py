@@ -234,14 +234,21 @@ def _retry_one(
 def _restore_canonical(out_dir: Path, article: Article) -> bool:
     """补建投递前恢复 canonical 导出；人工改稿保留原文件并报告冲突。
 
-    与批准稿一致或文件不存在时原子落盘；内容不一致说明人工改过，返回 False。
+    与批准稿一致时直接返回，不重写（避免比较与写入之间编辑器保存被覆盖）；
+    文件不存在时用独占创建（不覆盖已有目标）；创建撞上已出现的目标则重新
+    比较，不一致返回 False。服务锁约束不了编辑器，通过/不覆盖由结构保证。
     """
     text = article.to_text()
     article_file = out_dir / "article.md"
-    if article_file.exists() and article_file.read_text(encoding="utf-8") != text:
-        return False
+    if article_file.exists():
+        return article_file.read_text(encoding="utf-8") == text
     out_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write(article_file, text)
+    try:
+        with article_file.open("x", encoding="utf-8") as f:
+            f.write(text)
+    except FileExistsError:
+        # 比较后编辑器刚保存：重新比较，绝不覆盖
+        return article_file.read_text(encoding="utf-8") == text
     return True
 
 

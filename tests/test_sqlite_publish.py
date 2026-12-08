@@ -374,6 +374,48 @@ def test_backfill_keeps_human_edited_article_and_reports_conflict(tmp_path: Path
     assert store.delivery_for_task(task.id) is None
 
 
+def test_backfill_does_not_rewrite_matching_article(tmp_path: Path) -> None:
+    """文件与批准稿一致时直接返回，不重写（避免比较后编辑器保存被覆盖）。"""
+    store = _approved_without_delivery(tmp_path)
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    out_dir.mkdir(parents=True)
+    version = store.get_version("version")
+    assert version is not None
+    article_file = out_dir / "article.md"
+    article_file.write_text(version.article.to_text(), encoding="utf-8")
+    inode_before = article_file.stat().st_ino
+    results = retry_approved_deliveries(tmp_path / "workspace", None)
+    assert all("补建" not in r.message for r in results)
+    # 未重写：inode 不变（原子替换会换 inode）
+    assert article_file.stat().st_ino == inode_before
+
+
+def test_backfill_exclusive_create_collision_keeps_human_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """独占创建撞上比较后刚保存的人工稿：重新比较、保留文件、报告冲突。"""
+    store = _approved_without_delivery(tmp_path)
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    article_file = out_dir / "article.md"
+    real_open = Path.open
+
+    def racing_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == article_file and args and args[0] == "x":
+            # 模拟编辑器在存在性检查后、独占创建前保存人工稿
+            self.write_text("比较后保存的人工稿", encoding="utf-8")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", racing_open)
+    results = retry_approved_deliveries(tmp_path / "workspace", None)
+    assert len(results) == 1
+    assert results[0].status == "failed"
+    assert "冲突" in results[0].message
+    assert article_file.read_text(encoding="utf-8") == "比较后保存的人工稿"
+    task = store.get_task_by_day("2026-12-05")
+    assert task is not None
+    assert store.delivery_for_task(task.id) is None
+
+
 def test_backfill_isolates_lock_failure_and_continues(tmp_path: Path) -> None:
     """补建遇写锁超时逐篇隔离：失败不中止其余补建与重试。"""
     store = _approved_without_delivery(tmp_path)
