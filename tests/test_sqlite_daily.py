@@ -347,6 +347,69 @@ def test_interrupted_auto_export_recovers_on_rerun(tmp_path: Path) -> None:
     assert not (out_dir / ".article.auto.pending").exists()
 
 
+def test_second_interruption_during_recovery_still_converges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """恢复导出 B 时意图已换、文件未写又中断：重跑仍收敛到 B，不误判 A 为人工稿。"""
+    from inkloop.core.article import Article
+    from inkloop.core.sqlite_daily import _write_auto_article
+
+    store = _store(tmp_path)
+    store.create_topic("t1", "选题")
+    task = store.claim_next("2026-12-02")
+    assert task is not None
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-02"
+    out_dir.mkdir(parents=True)
+    article_a = Article("A稿标题", "封面", "摘要", "正文")
+    article_b = Article("B稿标题", "封面", "摘要", "正文")
+    article_file = out_dir / "article.md"
+    article_file.write_text(article_a.to_text(), encoding="utf-8")
+    (out_dir / ".article.auto.pending").write_text(article_a.to_text(), encoding="utf-8")
+    store.save_version("v1", task.id, 1, article_b)
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+
+    real_write = _write_auto_article
+    interrupted = False
+
+    def crash_after_intent(out: Path, text: str) -> None:
+        nonlocal interrupted
+        if not interrupted and text == article_b.to_text():
+            # 先正常走到「旧意图对账＋写新意图」，在写 article.md 前模拟再次退出
+            import inkloop.core.sqlite_daily as mod
+
+            original = mod._atomic_write
+
+            def exploding_atomic(path: Path, content: str) -> None:
+                if path.name == "article.md":
+                    raise RuntimeError("再次中断")
+                original(path, content)
+
+            monkeypatch.setattr(mod, "_atomic_write", exploding_atomic)
+            try:
+                real_write(out, text)
+            except RuntimeError:
+                interrupted = True
+            finally:
+                monkeypatch.setattr(mod, "_atomic_write", original)
+            # 中断后状态：文件仍 A，意图已 B，标记应已固化为 A
+            assert article_file.read_text(encoding="utf-8") == article_a.to_text()
+            assert (out / ".article.auto.pending").read_text(encoding="utf-8") == article_b.to_text()
+            assert (out / ".article.auto").read_text(encoding="utf-8") == article_a.to_text()
+            return
+        real_write(out, text)
+
+    monkeypatch.setattr("inkloop.core.sqlite_daily._write_auto_article", crash_after_intent)
+    first = _run(tmp_path / "workspace", writer=FakeWriter())
+    assert interrupted
+    assert first.status == "awaiting_review"
+    # 重跑：A 与标记一致视为未人工编辑，收敛到数据库的 B
+    again = _run(tmp_path / "workspace", writer=FakeWriter())
+    assert again.status == "awaiting_review"
+    assert "B稿标题" in article_file.read_text(encoding="utf-8")
+    assert (out_dir / ".article.auto").read_text(encoding="utf-8") == article_b.to_text()
+    assert not (out_dir / ".article.auto.pending").exists()
+
+
 def test_human_edit_still_protected_with_pending_marker(tmp_path: Path) -> None:
     """导出意图存在但文件被人工改成第三稿：保留人工修改，不覆盖。"""
     from inkloop.core.article import Article
