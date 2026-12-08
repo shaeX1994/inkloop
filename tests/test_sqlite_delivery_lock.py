@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from inkloop.core.article import Article
+from inkloop.core.article import Article, render_html
 from inkloop.core.daily import Busy, publish_approved, workspace_lock
 from inkloop.core.sqlite_delivery import LockedDelivery
 from inkloop.core.sqlite_state import SqliteState
@@ -59,7 +59,14 @@ class _Publisher:
         self.last_article = article
         return "draft"
 
-    def find_draft(self, title: str, thumb_media_id: str) -> str | None:
+    def find_draft(
+        self,
+        title: str,
+        thumb_media_id: str,
+        *,
+        content: str | None = None,
+        digest: str | None = None,
+    ) -> str | None:
         return None
 
 
@@ -314,10 +321,22 @@ def test_find_and_reconcile_draft_only_records_unique_match(tmp_path: Path) -> N
             self.found = found
             self.searches = 0
 
-        def find_draft(self, title: str, thumb_media_id: str) -> str | None:
+        def find_draft(
+            self,
+            title: str,
+            thumb_media_id: str,
+            *,
+            content: str | None = None,
+            digest: str | None = None,
+        ) -> str | None:
             self.searches += 1
             assert title == "标题"
             assert thumb_media_id == "thumb"
+            # 对账必须携带批准稿正文与摘要，确认远端草稿身份
+            version = store.latest_version(store.get_task_by_day("2026-12-05").id)  # type: ignore[union-attr]
+            assert version is not None
+            assert content == render_html(version.article)
+            assert digest == version.article.digest
             return self.found
 
     miss = Searching(None)

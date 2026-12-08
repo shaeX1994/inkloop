@@ -1045,7 +1045,16 @@ def test_wechat_draft_reconciliation_pages_and_matches_thumb(
             "item": [
                 {
                     "media_id": "ours",
-                    "content": {"news_item": [{"title": "同标题", "thumb_media_id": "our-thumb"}]},
+                    "content": {
+                        "news_item": [
+                            {
+                                "title": "同标题",
+                                "thumb_media_id": "our-thumb",
+                                "content": "<p>本次正文</p>",
+                                "digest": "本次摘要",
+                            }
+                        ]
+                    },
                 }
             ],
         },
@@ -1057,7 +1066,10 @@ def test_wechat_draft_reconciliation_pages_and_matches_thumb(
         return pages[len(offsets) - 1]
 
     monkeypatch.setattr(wechat_mod, "request_json", fake_request)
-    assert client.find_draft("同标题", "our-thumb") == "ours"
+    assert (
+        client.find_draft("同标题", "our-thumb", content="<p>本次正文</p>", digest="本次摘要")
+        == "ours"
+    )
     assert offsets == [0, 20]
 
 

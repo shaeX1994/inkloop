@@ -122,15 +122,25 @@ class LockedDelivery:
     def find_and_reconcile_draft(
         self, delivery_id: str, title: str, publisher: Publisher
     ) -> Delivery | None:
-        """草稿提交结果未知时，锁内按标题与封面素材对账；查到唯一匹配才补记。
+        """草稿提交结果未知时，锁内按标题、封面素材与正文摘要对账。
 
+        只有唯一匹配且内容确为本次批准稿才补记；同标题同封面的旧草稿不算。
         查不到返回 None，保持待人工核对；绝不重新提交。
         """
         with workspace_lock(self.lock_path):
             current = self.store.get_delivery(delivery_id)
             if current is None or current.status != "draft_pending":
                 return None
-            found = publisher.find_draft(title, current.thumb_media_id or "")
+            review = self.store.get_review(current.review_id)
+            version = self.store.get_version(review.version_id) if review else None
+            if version is None:
+                raise ValueError("投递未绑定有效稿件，无法安全对账")
+            found = publisher.find_draft(
+                title,
+                current.thumb_media_id or "",
+                content=render_html(version.article),
+                digest=version.article.digest,
+            )
             if not found:
                 return None
             return self.store.resolve_draft(delivery_id, current.draft_attempt_id or "", found)
