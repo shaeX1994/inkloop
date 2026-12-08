@@ -3,7 +3,7 @@
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from uuid import uuid4
 
 import pytest
@@ -496,7 +496,9 @@ def test_backfill_keeps_human_edited_article_and_reports_conflict(tmp_path: Path
     assert store.delivery_for_task(task.id) is None
 
 
-def test_backfill_does_not_rewrite_matching_article(tmp_path: Path) -> None:
+def test_backfill_does_not_rewrite_matching_article(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """文件与批准稿一致时直接返回，不重写（避免比较后编辑器保存被覆盖）。"""
     store = _approved_without_delivery(tmp_path)
     out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
@@ -505,11 +507,26 @@ def test_backfill_does_not_rewrite_matching_article(tmp_path: Path) -> None:
     assert version is not None
     article_file = out_dir / "article.md"
     article_file.write_text(version.article.to_text(), encoding="utf-8")
-    inode_before = article_file.stat().st_ino
+    # 直接监视写入：匹配分支不得对 article.md 发生任何写入（含原地重写）
+    writes: list[Path] = []
+    real_write_text = Path.write_text
+    real_open = Path.open
+
+    def spy_write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        writes.append(self)
+        return real_write_text(self, data, *args, **kwargs)
+
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> IO[Any]:
+        if self == article_file and any(c in mode for c in "wxa+"):
+            writes.append(self)
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", spy_write_text)
+    monkeypatch.setattr(Path, "open", spy_open)
     results = retry_approved_deliveries(tmp_path / "workspace", None)
     assert all("补建" not in r.message for r in results)
-    # 未重写：inode 不变（原子替换会换 inode）
-    assert article_file.stat().st_ino == inode_before
+    assert article_file not in writes
+    assert article_file.read_text(encoding="utf-8") == version.article.to_text()
 
 
 def test_backfill_exclusive_create_collision_keeps_human_edit(
@@ -521,11 +538,11 @@ def test_backfill_exclusive_create_collision_keeps_human_edit(
     article_file = out_dir / "article.md"
     real_open = Path.open
 
-    def racing_open(self: Path, *args: Any, **kwargs: Any) -> Any:
-        if self == article_file and args and args[0] == "x":
+    def racing_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> IO[Any]:
+        if self == article_file and mode == "x":
             # 模拟编辑器在存在性检查后、独占创建前保存人工稿
             self.write_text("比较后保存的人工稿", encoding="utf-8")
-        return real_open(self, *args, **kwargs)
+        return real_open(self, mode, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", racing_open)
     results = retry_approved_deliveries(tmp_path / "workspace", None)

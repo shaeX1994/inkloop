@@ -5,6 +5,7 @@ import pytest
 
 from inkloop import cli
 from inkloop.core.daily import Busy
+from inkloop.core.sqlite_state import SqliteState
 from inkloop.redaction import clear_registered_secrets
 
 
@@ -161,9 +162,8 @@ def test_delivery_status_no_task(workspace_dir: Path) -> None:
     assert cli.main(["delivery-status", "2026-12-03"]) == 1
 
 
-def _approved_without_delivery(workspace: Path) -> Any:
+def _approved_without_delivery(workspace: Path) -> SqliteState:
     from inkloop.core.article import Article
-    from inkloop.core.sqlite_state import SqliteState
 
     store = SqliteState(workspace)
     store.initialize()
