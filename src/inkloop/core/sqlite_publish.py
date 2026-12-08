@@ -98,8 +98,13 @@ def _send_steps(
     cover: Path | None,
     publisher: Publisher,
     author: str,
+    local_preparation_failed: bool = False,
 ) -> None:
-    """按当前状态推进上传与草稿提交；每步的锁与尝试持久化由 LockedDelivery 完成。"""
+    """按当前状态推进上传与草稿提交；每步的锁与尝试持久化由 LockedDelivery 完成。
+
+    本地准备失败时只允许待对账诊断，绝不发起新写入：入口快照与锁内状态之间
+    人工对账可能把 draft_pending 核销为 uploaded，此时不得借恢复豁免开始新草稿。
+    """
     current = store.get_delivery(delivery_id)
     if current is None:
         raise ValueError("投递记录不存在")
@@ -108,6 +113,8 @@ def _send_steps(
     if current.status == "draft_pending":
         _reconcile_pending_draft(locked, delivery_id, article, publisher)
         return
+    if local_preparation_failed:
+        raise ValueError("本地准备失败，不能开始新的远端写入；请修复本地产物后重试")
     if current.status == "ready":
         if cover is None:
             raise ValueError("封面未准备好，不能开始上传")
@@ -163,16 +170,16 @@ def publish_delivery(
     if context is None:
         return DailyResult("failed", "投递缺少完整的批准、稿件或选题记录")
     article, topic_title, out_dir = context
-    out_dir.mkdir(parents=True, exist_ok=True)
     if delivery.status == "drafted":
         return DailyResult("done", f"已存入草稿箱：《{article.title}》", out_dir)
     try:
+        out_dir.mkdir(parents=True, exist_ok=True)
         cover, local_error = _prepare_products(
             out_dir, article, topic_title, need_cover=delivery.status == "ready"
         )
     except OSError as e:
-        # 本地产物落盘失败（如 article.html 被目录占用）：待对账恢复不依赖本地
-        # HTML，继续走远端对账/诊断；需要本地准备的状态仍安全失败
+        # 本地准备失败（目录创建或 article.html 被占用）：待对账恢复不依赖本地
+        # 产物，继续走远端对账/诊断；需要本地准备的状态仍安全失败
         log.warning("本地产物准备失败：%s", type(e).__name__)
         cover, local_error = None, f"本地产物准备失败：{type(e).__name__}"
     if local_error is None and publisher is None:
@@ -191,6 +198,7 @@ def publish_delivery(
         publisher=publisher,
         author=author,
         out_dir=out_dir,
+        local_preparation_failed=local_error is not None,
     )
 
 
@@ -204,6 +212,7 @@ def _send_and_classify(
     publisher: Publisher,
     author: str,
     out_dir: Path,
+    local_preparation_failed: bool = False,
 ) -> DailyResult:
     try:
         _send_steps(
@@ -214,6 +223,7 @@ def _send_and_classify(
             cover=cover,
             publisher=publisher,
             author=author,
+            local_preparation_failed=local_preparation_failed,
         )
     except Busy as e:
         return DailyResult("busy", str(e))

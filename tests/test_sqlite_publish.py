@@ -287,6 +287,55 @@ def test_pending_recovery_independent_of_local_html_failure(tmp_path: Path) -> N
     assert blocked.upload_calls == 0
 
 
+def test_mkdir_failure_still_reaches_pending_diagnostic(tmp_path: Path) -> None:
+    """日期目录创建失败（被文件占用）：待对账诊断仍返回尝试 ID。"""
+    store, delivery_id = _approved(tmp_path)
+    assert store.begin_upload(delivery_id, 0, "up-a") is not None
+    out_root = tmp_path / "workspace" / "out"
+    out_root.mkdir(parents=True)
+    (out_root / "2026-12-05").write_text("占位文件", encoding="utf-8")  # mkdir 必然失败
+    publisher = _Publisher()
+    result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
+    assert result.status == "needs_reconciliation"
+    assert "待核对尝试 ID" in result.message
+    assert publisher.upload_calls == 0
+
+
+def test_local_failure_recovery_never_starts_new_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本地准备失败后人工核销使状态变 uploaded：同次调用不得开始新草稿。"""
+    store, delivery_id = _approved(tmp_path)
+    uploaded = store.begin_upload(delivery_id, 0, "up-a")
+    assert uploaded is not None
+    done_upload = store.resolve_upload(delivery_id, "up-a", "thumb")
+    assert store.begin_draft(delivery_id, done_upload.revision, "dr-a") is not None
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    (out_dir / "article.html").mkdir(parents=True)
+
+    class ResolvingPublisher(_Publisher):
+        def find_draft(
+            self,
+            title: str,
+            thumb_media_id: str,
+            *,
+            content: str | None = None,
+            digest: str | None = None,
+        ) -> str | None:
+            self.find_calls += 1
+            # 模拟人工在自动对账前已确认远端不存在：状态回到 uploaded
+            store.resolve_draft(delivery_id, "dr-a", None, confirmed_absent=True)
+            return None
+
+    publisher = ResolvingPublisher()
+    result = publish_delivery(tmp_path / "workspace", delivery_id, publisher)
+    assert result.status == "failed"
+    assert publisher.draft_calls == 0  # 恢复豁免绝不发起新写入
+    current = store.get_delivery(delivery_id)
+    assert current is not None
+    assert current.status == "uploaded"
+
+
 def test_uploaded_and_pending_resume_without_local_cover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
