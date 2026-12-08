@@ -1,5 +1,7 @@
 """SQLite 投递编排：封面缓存、对账、错误分类与逐篇隔离。"""
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -306,6 +308,76 @@ def test_retry_isolates_failures_and_orders_by_day(
     results = retry_approved_deliveries(tmp_path / "workspace", FirstFails())
     assert [r.status for r in results] == ["failed", "done"]
     assert len(calls) == 2
+
+
+def _approved_without_delivery(tmp_path: Path, day: str = "2026-12-05") -> SqliteState:
+    """已批准但缺投递：模拟 record_review 提交后、prepare_delivery 前崩溃。"""
+    store = SqliteState(tmp_path / "workspace")
+    store.initialize()
+    store.create_topic("topic", "选题｜副题")
+    task = store.claim_next(day)
+    assert task is not None
+    store.save_version("version", task.id, 1, Article("标题", "封面短语", "摘要", "正文"))
+    assert store.transition(task.id, task.revision, "awaiting_review") is not None
+    store.record_review("review", "version", "approved", "account")
+    return store
+
+
+def test_backfill_restores_canonical_article(tmp_path: Path) -> None:
+    """补建投递前恢复 canonical 导出：文件缺失或与批准稿一致时落盘。"""
+    store = _approved_without_delivery(tmp_path)
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    article_file = out_dir / "article.md"
+    assert not article_file.exists()
+    results = retry_approved_deliveries(tmp_path / "workspace", None)
+    # 补建成功；重试因未配置 publisher 返回本地失败，不属于补建失败
+    assert all("补建" not in r.message for r in results)
+    version = store.get_version("version")
+    assert version is not None
+    assert article_file.read_text(encoding="utf-8") == version.article.to_text()
+    assert store.delivery_for_task(store.get_task_by_day("2026-12-05").id) is not None  # type: ignore[union-attr]
+    # 再跑幂等：文件一致不报错，不重复建投递
+    again = retry_approved_deliveries(tmp_path / "workspace", None)
+    assert all("补建" not in r.message for r in again)
+
+
+def test_backfill_keeps_human_edited_article_and_reports_conflict(tmp_path: Path) -> None:
+    """人工改稿与批准稿不一致：保留文件、不建投递、明确报告冲突。"""
+    store = _approved_without_delivery(tmp_path)
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    out_dir.mkdir(parents=True)
+    article_file = out_dir / "article.md"
+    article_file.write_text("人工修改过的内容", encoding="utf-8")
+    results = retry_approved_deliveries(tmp_path / "workspace", None)
+    assert len(results) == 1
+    assert results[0].status == "failed"
+    assert "冲突" in results[0].message
+    assert article_file.read_text(encoding="utf-8") == "人工修改过的内容"
+    task = store.get_task_by_day("2026-12-05")
+    assert task is not None
+    assert store.delivery_for_task(task.id) is None
+
+
+def test_backfill_isolates_lock_failure_and_continues(tmp_path: Path) -> None:
+    """补建遇写锁超时逐篇隔离：失败不中止其余补建与重试。"""
+    store = _approved_without_delivery(tmp_path)
+    # 第二篇已批准且有投递（可重试）
+    store.create_topic("topic2", "选题二")
+    task2 = store.claim_next("2026-12-06")
+    assert task2 is not None
+    store.save_version("version2", task2.id, 1, Article("标题二", "封面二", "摘要", "正文"))
+    assert store.transition(task2.id, task2.revision, "awaiting_review") is not None
+    store.record_review("review2", "version2", "approved", "account")
+    store.prepare_delivery("delivery2", "review2", "account")
+    # 同进程另一连接持写事务超过 prepare_delivery 的 5 秒等待：补建必然超时
+    with closing(sqlite3.connect(store.path, timeout=5.0, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        results = retry_approved_deliveries(tmp_path / "workspace", None)
+        holder.execute("COMMIT")
+    # 补建失败被隔离为逐篇结果；第二篇重试也失败但不中止本次运行
+    assert any(r.status == "failed" and "补建" in r.message for r in results)
+    assert len(results) == 2
+    assert store.delivery_for_task(store.get_task_by_day("2026-12-05").id) is None  # type: ignore[union-attr]
 
 
 def test_publish_rejects_mismatched_account(

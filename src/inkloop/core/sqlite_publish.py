@@ -231,18 +231,61 @@ def _retry_one(
         return DailyResult("failed", "重试草稿失败")
 
 
+def _restore_canonical(out_dir: Path, article: Article) -> bool:
+    """补建投递前恢复 canonical 导出；人工改稿保留原文件并报告冲突。
+
+    与批准稿一致或文件不存在时原子落盘；内容不一致说明人工改过，返回 False。
+    """
+    text = article.to_text()
+    article_file = out_dir / "article.md"
+    if article_file.exists() and article_file.read_text(encoding="utf-8") != text:
+        return False
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write(article_file, text)
+    return True
+
+
+def _backfill_one(store: SqliteState, review_id: str) -> DailyResult | None:
+    """幂等补建一条已批准缺投递的记录；成功返回 None，失败返回逐篇结果。"""
+    review = store.get_review(review_id)
+    version = store.get_version(review.version_id) if review else None
+    task = store.get_task(version.task_id) if version else None
+    if review is None or version is None or task is None:
+        return DailyResult("failed", "补建投递失败：批准、稿件或任务记录不完整")
+    out_dir = store.path.parent / "out" / task.day
+    if not _restore_canonical(out_dir, version.article):
+        return DailyResult(
+            "failed",
+            f"补建投递冲突：{task.day} 的 article.md 与批准稿不一致，"
+            "已保留人工修改，请重新走审稿批准流程",
+            out_dir,
+        )
+    # 先恢复 canonical 再建投递：只要投递存在，本地文件就与批准版本一致
+    store.prepare_delivery(uuid4().hex, review.id, review.account_id)
+    return None
+
+
 def retry_approved_deliveries(
     workspace: Path, publisher: Publisher | None, *, author: str = ""
 ) -> list[DailyResult]:
     """按任务日期先后重试可自动重试的投递；单篇失败不阻断其他稿件。
 
     先幂等补建「已批准但缺投递」的记录（record_review 提交后、prepare_delivery 前
-    崩溃的情形），按原批准账号补建，不重复批准、不改动人工文件。
+    崩溃的情形），按原批准账号补建，不重复批准；补建前恢复 canonical 导出，
+    人工改稿保留原文件并报告冲突。逐篇隔离失败（含写锁超时），不中止本次运行。
     """
     store = SqliteState(workspace)
+    backfill_failures: list[DailyResult] = []
     for review in store.approved_reviews_without_delivery():
-        store.prepare_delivery(uuid4().hex, review.id, review.account_id)
-    return [
+        try:
+            failure = _backfill_one(store, review.id)
+        except Exception as e:  # noqa: BLE001 - 逐篇隔离，返回安全失败结果供 CLI 告警
+            log.warning("补建投递失败")
+            log.debug("失败类型：%s", type(e).__name__)
+            failure = DailyResult("failed", "补建投递失败")
+        if failure is not None:
+            backfill_failures.append(failure)
+    return backfill_failures + [
         _retry_one(workspace, delivery.id, publisher, author)
         for delivery in store.retryable_deliveries()
     ]
