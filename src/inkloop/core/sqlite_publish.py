@@ -308,8 +308,9 @@ def retry_approved_deliveries(
     先幂等补建「已批准但缺投递」的记录（record_review 提交后、prepare_delivery 前
     崩溃的情形），按原批准账号补建，不重复批准；补建前恢复 canonical 导出，
     人工改稿保留原文件并报告冲突。逐篇隔离失败（含写锁超时），不中止本次运行。
-    待对账的投递不自动重发，但逐篇报告（附尝试 ID）：尝试持久化后中断的
-    批准不会在后续批量运行中被静默搁置。
+    待对账的投递不自动重发，但逐篇报告（附投递 ID、阶段与尝试 ID）：尝试
+    持久化后中断的批准不会在后续批量运行中被静默搁置。本轮重试已返回结果
+    的投递不重复报告。
     """
     store = SqliteState(workspace)
     backfill_failures: list[DailyResult] = []
@@ -322,16 +323,23 @@ def retry_approved_deliveries(
             failure = DailyResult("failed", "补建投递失败")
         if failure is not None:
             backfill_failures.append(failure)
+    retryable = store.retryable_deliveries()
     results = backfill_failures + [
-        _retry_one(workspace, delivery.id, publisher, author)
-        for delivery in store.retryable_deliveries()
+        _retry_one(workspace, delivery.id, publisher, author) for delivery in retryable
     ]
+    processed = {delivery.id for delivery in retryable}
     for delivery in store.pending_deliveries():
-        attempt = delivery.upload_attempt_id or delivery.draft_attempt_id or ""
+        if delivery.id in processed:
+            continue  # 本轮重试已返回该投递的结果（含进入待对账的诊断）
+        if delivery.status == "upload_pending":
+            stage, attempt = "封面上传", delivery.upload_attempt_id or ""
+        else:
+            stage, attempt = "草稿提交", delivery.draft_attempt_id or ""
         results.append(
             DailyResult(
                 "needs_reconciliation",
-                f"待人工核对（尝试 ID：{attempt}）；核对前不自动重发",
+                f"投递 {delivery.id} 的{stage}结果待人工核对"
+                f"（尝试 ID：{attempt}）；核对前不自动重发",
             )
         )
     return results
