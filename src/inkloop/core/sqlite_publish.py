@@ -248,20 +248,26 @@ def retry_approved_deliveries(
 ) -> list[DailyResult]:
     """按任务日期先后重试可自动重试的投递；单篇失败不阻断其他稿件。
 
-    待对账的投递不自动重发，但逐篇报告（附尝试 ID）：尝试持久化后中断的
-    批准不会在后续批量运行中被静默搁置。
+    待对账的投递不自动重发，但逐篇报告（附投递 ID、阶段与尝试 ID）：尝试
+    持久化后中断的批准不会在后续批量运行中被静默搁置。本轮重试已返回结果
+    的投递不重复报告。
     """
     store = SqliteState(workspace)
-    results = [
-        _retry_one(workspace, delivery.id, publisher, author)
-        for delivery in store.retryable_deliveries()
-    ]
+    retryable = store.retryable_deliveries()
+    results = [_retry_one(workspace, delivery.id, publisher, author) for delivery in retryable]
+    processed = {delivery.id for delivery in retryable}
     for delivery in store.pending_deliveries():
-        attempt = delivery.upload_attempt_id or delivery.draft_attempt_id or ""
+        if delivery.id in processed:
+            continue  # 本轮重试已返回该投递的结果（含进入待对账的诊断）
+        if delivery.status == "upload_pending":
+            stage, attempt = "封面上传", delivery.upload_attempt_id or ""
+        else:
+            stage, attempt = "草稿提交", delivery.draft_attempt_id or ""
         results.append(
             DailyResult(
                 "needs_reconciliation",
-                f"待人工核对（尝试 ID：{attempt}）；核对前不自动重发",
+                f"投递 {delivery.id} 的{stage}结果待人工核对"
+                f"（尝试 ID：{attempt}）；核对前不自动重发",
             )
         )
     return results

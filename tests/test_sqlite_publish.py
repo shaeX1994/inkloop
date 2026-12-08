@@ -419,6 +419,8 @@ def test_batch_surfaces_pending_deliveries_with_attempt_id(tmp_path: Path) -> No
     assert len(results) == 1
     assert results[0].status == "needs_reconciliation"
     assert "up-stranded" in results[0].message
+    assert delivery_id in results[0].message  # 携带投递身份
+    assert "封面上传" in results[0].message  # 区分阶段
     assert publisher.upload_calls == 0  # 绝不自动重发
     assert publisher.draft_calls == 0
     # 人工核销后不再报告
@@ -427,6 +429,33 @@ def test_batch_surfaces_pending_deliveries_with_attempt_id(tmp_path: Path) -> No
     )
     again = retry_approved_deliveries(tmp_path / "workspace", publisher)
     assert all(r.status != "needs_reconciliation" for r in again)
+
+
+def test_batch_does_not_double_report_delivery_entering_pending_this_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本轮重试后进入待对账的投递只返回一条结果，不重复报告、不重发。"""
+    store, delivery_id = _approved(tmp_path)
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: True)
+
+    class UncertainUpload(_Publisher):
+        def upload_image_bytes(self, filename: str, content: bytes) -> str:
+            self.upload_calls += 1
+            raise TimeoutError("响应丢失")
+
+    publisher = UncertainUpload()
+    results = retry_approved_deliveries(tmp_path / "workspace", publisher)
+    assert len(results) == 1  # 重试诊断已含尝试 ID，不再追加待对账报告
+    assert results[0].status == "needs_reconciliation"
+    assert "待核对尝试 ID" in results[0].message
+    assert publisher.upload_calls == 1
+    current = store.get_delivery(delivery_id)
+    assert current is not None
+    assert current.status == "upload_pending"
 
 
 def test_missing_delivery_and_resolution_validation(tmp_path: Path) -> None:
