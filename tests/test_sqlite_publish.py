@@ -494,6 +494,38 @@ def test_batch_does_not_double_report_delivery_entering_pending_this_run(
     assert current.status == "upload_pending"
 
 
+def test_atomic_write_failure_leaves_no_temp_files(tmp_path: Path) -> None:
+    """目标被目录占用导致替换失败：本次独占临时文件被清理，重试不累积。"""
+    from inkloop.core.sqlite_publish import _atomic_write
+
+    target = tmp_path / "article.html"
+    target.mkdir()  # 同名目录占用：replace 必然失败
+    for _ in range(3):
+        with pytest.raises(PermissionError):
+            _atomic_write(target, "<p>正文</p>")
+    assert list(tmp_path.glob("article.html.*.tmp")) == []
+
+
+def test_cover_replace_failure_leaves_no_temp_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """封面目标被目录占用：生成成功但替换失败时清理本次独占封面临时文件。"""
+    _store, delivery_id = _approved(tmp_path)
+    out_dir = tmp_path / "workspace" / "out" / "2026-12-05"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"cover.{_cover_file_key(delivery_id)}.jpg").mkdir()
+    monkeypatch.setattr(
+        "inkloop.core.sqlite_publish.make_cover",
+        lambda phrase, place, out, font_path=None: out.write_bytes(b"jpeg") or out,
+    )
+    monkeypatch.setattr("inkloop.core.sqlite_publish.is_valid_jpeg", lambda p: p.is_file())
+    result = publish_delivery(tmp_path / "workspace", delivery_id, _Publisher())
+    assert result.status == "failed"
+    assert list(out_dir.glob("cover.*.jpg")) == [
+        out_dir / f"cover.{_cover_file_key(delivery_id)}.jpg"
+    ]  # 只剩占位目录，无残留临时 jpg
+
+
 def test_missing_delivery_and_resolution_validation(tmp_path: Path) -> None:
     store, delivery_id = _approved(tmp_path)
     missing = publish_delivery(tmp_path / "workspace", "no-such", _Publisher())
