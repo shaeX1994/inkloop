@@ -28,10 +28,14 @@ log = logging.getLogger(__name__)
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    # 每次调用独占临时文件：并行准备不会互相移走对方的 .tmp
+    # 每次调用独占临时文件：并行准备不会互相移走对方的 .tmp。
+    # 替换失败（目标被目录占用等）时清理本次临时文件，重试不累积残留。
     tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _failure_result(
@@ -94,8 +98,11 @@ def _prepare_cover(out_dir: Path, article: Article, topic_title: str, delivery_i
     cached_phrase = marker.read_text(encoding="utf-8") if marker.is_file() else None
     if cached_phrase != article.cover_phrase or not is_valid_jpeg(cover):
         tmp = cover.with_name(f"cover.{uuid4().hex}.jpg")
-        make_cover(article.cover_phrase, topic_place(topic_title), tmp)
-        tmp.replace(cover)
+        try:
+            make_cover(article.cover_phrase, topic_place(topic_title), tmp)
+            tmp.replace(cover)
+        finally:
+            tmp.unlink(missing_ok=True)
         _atomic_write(marker, article.cover_phrase)
     return cover
 
